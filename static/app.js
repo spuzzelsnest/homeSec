@@ -1338,8 +1338,9 @@
     return b;
   }
 
-  function detectorRow(title, description, on, onChange, sens, onSens, disabled) {
-    const li = node('li', `set-row${on ? '' : ' off'}`);
+  function detectorRow(title, description, on, onChange, sens, onSens, disabled, locked) {
+    const li = node('li', `set-row${on ? '' : ' off'}${locked ? ' locked' : ''}`);
+    if (locked) { li.setAttribute('aria-disabled', 'true'); li.inert = true; disabled = true; }
     li.append(switchButton(on, title, onChange, disabled));
     const text = node('div');
     text.append(node('span', 'set-name', title), node('span', 'set-desc', description));
@@ -1369,6 +1370,7 @@
     const list = $('set-detectors');
     list.replaceChildren();
     const found = data.check.available;
+    const locked = data.detection !== 'on';  // detection off: the detectors below can't be changed (the server refuses too)
     list.append(detectorRow('Detection', 'The master switch: off, and nothing is watched or alerted.', data.detection === 'on',
       async (on) => { await sendForm('/api/detection', { state: on ? 'on' : 'off' }); }, null, null, false));
     for (const name of Object.keys(DETECTOR_NAMES)) {
@@ -1383,7 +1385,7 @@
       list.append(detectorRow(title, description, alwaysOn ? true : d.on && !needsModel,
         async (on) => { await sendForm('/api/settings', { detector: name, on: on ? 'on' : 'off' }); },
         d.sens, async (level) => { await sendForm('/api/settings', { detector: name, sens: level }); },
-        needsModel || alwaysOn));
+        needsModel || alwaysOn, locked));
     }
     message($('set-note'), found ? 'Sensitivity: Low needs more certainty before it reacts, High reacts sooner and gives more false alarms.'
       : `People, birds, dogs and cats need the object model: ${data.check.note}. Every movement is an alert until it is there.`, '');

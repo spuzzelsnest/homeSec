@@ -910,6 +910,7 @@ body.viewer .admin-only { display: none !important; }
   border-radius: 12px;
   background: #0d151e;
 }
+.set-row.locked { filter: blur(2.5px) grayscale(0.6); opacity: 0.55; pointer-events: none; user-select: none; cursor: not-allowed; }
 .set-row.off .set-name, .set-row.off .set-desc { opacity: 0.55; }
 .set-name { font-weight: 600; }
 .set-desc { display: block; color: var(--muted); font-size: 0.78rem; }

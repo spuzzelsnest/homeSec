@@ -3492,6 +3492,10 @@ def make_handler(app: App):
             sens = form.get("sens", [""])[0] or None
             if name not in DETECTORS or (on is None and sens is None):
                 return self._send(400, b"bad request")
+            if app.control.paused:  # locked on the server too: the page only mirrors this
+                log.warning("setting change refused, detection is off (%s, %s)", self.user["name"], self._ip())
+                self._audit("setting_refused", f"{name}: detection is off")
+                return self._json({"error": "Detection is off. Switch it on before changing the detectors."}, 409)
             try:
                 app.settings.set(name, on, sens, self.user["name"])
             except ValueError as exc:
