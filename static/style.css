@@ -79,6 +79,8 @@ button.pill:disabled { opacity: 0.6; cursor: progress; }
 .pill[data-state="live"] .dot { background: var(--accent); animation: pulse 2s ease-out infinite; }
 .pill[data-state="retry"], .pill[data-state="connecting"] { color: var(--warn); border-color: rgba(245, 165, 36, 0.4); }
 .pill[data-state="retry"] .dot, .pill[data-state="connecting"] .dot { background: var(--warn); }
+.pill[data-state="idle"] { color: var(--muted); }
+.pill[data-state="idle"] .dot { background: var(--muted); }
 .pill[data-state="offline"] { color: var(--danger); border-color: rgba(240, 72, 90, 0.45); }
 .pill[data-state="offline"] .dot { background: var(--danger); }
 #detection[data-state="on"] { color: var(--ok); border-color: rgba(52, 211, 153, 0.4); }

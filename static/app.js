@@ -77,6 +77,8 @@
     let message = '';
     if (offline) {
       state = 'offline'; text = 'Offline'; message = 'No contact with the Pi. Trying again…';
+    } else if (view !== 'live') {
+      state = 'idle'; text = 'Stream paused';   // the stream only runs on the Live tab
     } else if (streamError) {
       state = 'retry'; text = 'Reconnecting'; message = 'The camera stream was interrupted. Trying again…';
     } else if (el.stream.naturalWidth > 0) {
@@ -1529,6 +1531,7 @@
       const tab = $(`nav-${v}`);
       if (v === view) tab.setAttribute('aria-current', 'page'); else tab.removeAttribute('aria-current');
     }
+    updateLive();
     if (view === 'live') {
       startStream();
       requestAnimationFrame(() => { drawSpark(); updateArrows(); });
