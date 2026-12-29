@@ -1,7 +1,15 @@
-.gitignore
-
-
-#Directories
-tests/
+# Python
 __pycache__/
+*.pyc
+
+# the AI model is downloaded by deploy.sh, not kept in git
 models/
+
+# settings and secrets live in /etc/homesec, but never commit a copy
+homesec.env
+.env
+
+# editors and macOS
+.DS_Store
+.idea/
+.vscode/
