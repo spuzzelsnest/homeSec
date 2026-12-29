@@ -964,20 +964,12 @@ body.viewer .admin-only { display: none !important; }
   .health li b { overflow-wrap: anywhere; }
 }
 .validate-tools { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-/* the result of a check: a box next to the buttons, coloured by outcome, gone while empty */
+/* the result of a check: a box next to the buttons, always there, coloured by outcome (info: grey) */
 #val-msg { flex: 1 1 18rem; min-width: 0; min-height: 0; padding: 8px 14px; border-radius: 10px; border: 1px solid var(--panel-edge);
   background: #0d151e; font-size: 0.85rem; line-height: 1.35; overflow-wrap: anywhere; }
-#val-msg:empty { display: none; }
+#val-msg.info { color: var(--muted); }
 #val-msg.good { border-color: rgba(52, 211, 153, 0.45); background: rgba(52, 211, 153, 0.08); }
 #val-msg.bad { border-color: rgba(251, 113, 133, 0.55); background: rgba(251, 113, 133, 0.1); }
-.val-result { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: 16px; align-items: start; }
-.val-result[hidden] { display: none; }
-.val-result img { width: 100%; height: auto; border-radius: 12px; border: 1px solid var(--panel-edge); background: #000; }
-.val-table { width: 100%; border-collapse: collapse; font-size: 0.85rem; font-variant-numeric: tabular-nums; }
-.val-table th { text-align: left; color: var(--muted); font-weight: 500; font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.08em; }
-.val-table th, .val-table td { padding: 6px 8px; border-bottom: 1px solid var(--panel-edge); }
-.val-table .seen { color: var(--accent); font-weight: 700; }
 @media (max-width: 62rem) {
   .view.settings { grid-template-columns: minmax(0, 1fr); }
-  .val-result { grid-template-columns: minmax(0, 1fr); }
-}
+  }

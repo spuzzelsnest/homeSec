@@ -1486,11 +1486,10 @@
     const label = button.textContent;
     button.disabled = true;
     button.textContent = busy;
-    message($('val-msg'), '', '');
+    message($('val-msg'), what === 'mail' ? 'Sending a test mail…' : 'Posting a test Slack message…', 'info');
     try {
       const r = await sendForm(`/api/validate/${what}`, {});
-      if (what === 'detectors') showDetectorCheck(r);
-      else message($('val-msg'), `${r.detail} (${r.took} s)`, r.ok ? 'good' : 'bad');
+      message($('val-msg'), `${r.detail} (${r.took} s)`, r.ok ? 'good' : 'bad');
     } catch (err) {
       message($('val-msg'), err.message, 'bad');
     } finally {
@@ -1499,28 +1498,31 @@
     }
   }
 
-  function showDetectorCheck(r) {
-    $('val-result').hidden = false;
-    $('val-picture').src = r.picture;
-    const table = $('val-table');
-    table.replaceChildren();
-    const head = table.insertRow();
-    for (const h of ['Detector', 'Sure', 'Needs', 'Result']) head.append(Object.assign(document.createElement('th'), { textContent: h }));
-    const add = (name, sure, needs, seen, off) => {
-      const row = table.insertRow();
-      row.insertCell().textContent = name;
-      row.insertCell().textContent = sure;
-      row.insertCell().textContent = needs;
-      const cell = row.insertCell();
-      cell.textContent = off ? (seen ? 'seen, switched off' : 'switched off') : seen ? 'seen' : 'nothing';
-      if (seen && !off) cell.className = 'seen';
-    };
-    add('Motion', `${r.motion.score}%`, `${r.motion.bar}%`, r.motion.score >= r.motion.bar, !r.motion.on);
-    for (const o of r.objects) add(DETECTOR_NAMES[o.name][0], `${Math.round(o.score * 100)}%`, `${Math.round(o.bar * 100)}%`, o.seen, !o.on);
-    message($('val-msg'), `Checked at ${r.at} (${r.took} s). Boxes in the picture mark what passed its bar.`, 'good');
+  // "Check now": a live look at the checks above. One picture is taken and the object model runs on it (so the
+  // camera and the model really answer), then the checks are read again. Nothing is sent, nothing is shown but the result.
+  async function checkNow(button) {
+    const label = button.textContent;
+    button.disabled = true;
+    button.textContent = 'Checking…';
+    message($('val-msg'), 'Checking the camera and the object model…', 'info');
+    let live = '', liveBad = '';
+    try {
+      const r = await sendForm('/api/validate/detectors', {});
+      live = `Camera and object model answered in ${r.took} s.`;
+    } catch (err) {
+      liveBad = `Camera or object model did not answer: ${err.message}`;
+    }
+    await loadSettings();
+    const bad = (settingsData ? settingsData.health : []).filter((h) => !h.ok).map((h) => h.name);
+    if (liveBad) bad.unshift('Camera / object model');
+    const at = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    if (bad.length) message($('val-msg'), `${at}: ${bad.length === 1 ? '1 problem' : `${bad.length} problems`}: ${bad.join(', ')}. ${liveBad}`.trim(), 'bad');
+    else message($('val-msg'), `${at}: all checks ok. ${live}`, 'good');
+    button.disabled = false;
+    button.textContent = label;
   }
 
-  $('val-detectors').addEventListener('click', (e) => validate('detectors', e.currentTarget, 'Looking…'));
+  $('val-detectors').addEventListener('click', (e) => checkNow(e.currentTarget));
   $('val-mail').addEventListener('click', (e) => validate('mail', e.currentTarget, 'Sending…'));
   $('val-slack').addEventListener('click', (e) => validate('slack', e.currentTarget, 'Sending…'));
 
