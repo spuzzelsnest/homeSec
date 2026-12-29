@@ -263,6 +263,8 @@ class Config:
     video_kbps: int
     visit_keep_days: int
     alert_video: bool
+    manual_record: bool
+    record_seconds: int
     db_file: Path
     login: bool
     session_hours: int
@@ -387,6 +389,8 @@ class Config:
             video_kbps=r.number("VIDEO_KBPS", 8000, int, 500, 25000),
             visit_keep_days=r.number("VISIT_KEEP_DAYS", 30, int, 1, 3650),
             alert_video=r.flag("ALERT_VIDEO", True),
+            manual_record=r.flag("RECORD_BUTTON", True),  # the "Motion detected" record button in the console
+            record_seconds=r.number("RECORD_SECONDS", 30, int, 15, 180),  # its default length
             db_file=Path(r.text("DB_FILE")) if r.text("DB_FILE") else Path(r.text("IMAGE_DIR", "/var/lib/homesec")) / "homesec.db",
             login=r.flag("LOGIN", True),
             session_hours=r.number("SESSION_HOURS", 720, int, 1, 8760),  # 30 days with "keep me signed in"
@@ -869,7 +873,8 @@ class PiCamera:
         self.color_width = 0  # when set, read_gray also keeps a small colour copy in .color
         self.color: Optional[np.ndarray] = None
         self.video: Optional[VideoBuffer] = None
-        video = cfg.alert_video or (bool(cfg.record_objects) and cfg.object_check != "off")
+        # the video encoder also serves the record button and visits that are switched on later in the console
+        video = cfg.alert_video or cfg.manual_record or cfg.object_check != "off"
         try:
             model = str(self._cam.camera_properties.get("Model", "")).upper()  # e.g. IMX477
         except Exception:  # not every camera reports a model
@@ -1258,10 +1263,7 @@ class ObjectCheck:
             self._net = cv2.dnn.readNetFromONNX(str(model))
         except Exception as exc:  # cv2.error
             raise ConfigError(f"cannot load the model {model}: {exc}") from None
-        self.objects = tuple(objects)
-        self.confidence = confidence
-        self.extra = tuple(extra)
-        self.extra_confidence = extra_confidence
+        self.set_targets({o: confidence for o in objects}, {o: extra_confidence for o in extra})
         grids, strides = [], []
         for stride in (8, 16, 32):
             n = self.SIZE // stride
@@ -1270,6 +1272,12 @@ class ObjectCheck:
             strides.append(np.full((n * n, 1), stride))
         self._grid = np.concatenate(grids).astype(np.float32)
         self._stride = np.concatenate(strides).astype(np.float32)
+
+    def set_targets(self, alert: dict, extra: dict) -> None:
+        """What to look for, name -> the confidence that is needed. Called from the web page while the
+        detection thread runs: both dictionaries are swapped in one assignment, so a check never sees half."""
+        self._targets = (dict(alert), dict(extra))
+        self.objects, self.extra = tuple(alert), tuple(extra)
 
     def _run(self, image: np.ndarray) -> tuple:
         """The model's raw answer for a BGR picture, plus what is needed to map boxes back."""
@@ -1281,24 +1289,33 @@ class ObjectCheck:
         self._net.setInput(cv2.dnn.blobFromImage(canvas))
         return self._net.forward()[0], scale, w, h  # rows: cx, cy, w, h, objectness, 80 class scores
 
-    def _best(self, run: tuple, names: tuple, confidence: float) -> Optional[Found]:
+    def _best(self, run: tuple, wanted: dict) -> Optional[Found]:
+        """The best of the `wanted` objects (name -> confidence needed), or None."""
         out, scale, w, h = run
-        if not names:
+        if not wanted:
             return None
+        names = tuple(wanted)
         ids = np.array([COCO_NAMES.index(n) for n in names])
+        needed = np.array([wanted[n] for n in names], dtype=np.float32)
         scores = out[:, 4:5] * out[:, 5:][:, ids]
-        row, col = np.unravel_index(int(np.argmax(scores)), scores.shape)
+        row, col = np.unravel_index(int(np.argmax(scores / needed)), scores.shape)  # each against its own bar
         best = float(scores[row, col])
-        if best < confidence:
+        if best < wanted[names[col]]:
             return None
         cx, cy = (out[row, :2] + self._grid[row]) * self._stride[row]
         bw, bh = np.exp(out[row, 2:4]) * self._stride[row]
         box = ((cx - bw / 2) / scale / w, (cy - bh / 2) / scale / h, (cx + bw / 2) / scale / w, (cy + bh / 2) / scale / h)
         return Found(names[col], best, tuple(float(min(1.0, max(0.0, v))) for v in box))
 
-    def _detect(self, image: np.ndarray) -> Optional[Found]:
-        """Best alert object in a BGR picture, or None."""
-        return self._best(self._run(image), self.objects, self.confidence)
+    def scan(self, image: np.ndarray, names: tuple) -> list:
+        """How sure the model is of each of `names` in a BGR picture, for the settings page: a list of
+        (name, score, box) for every name, whether or not it passes its bar."""
+        run = self._run(image)
+        found = []
+        for name in names:
+            best = self._best(run, {name: 1e-6})
+            found.append((name, best.confidence if best else 0.0, best.box if best else None))
+        return found
 
     @staticmethod
     def _crop(image: np.ndarray, near: tuple, factor: float, minimum: float, square: bool) -> tuple:
@@ -1328,22 +1345,23 @@ class ObjectCheck:
 
     def find(self, image: np.ndarray, near: Optional[tuple] = None) -> Optional[Found]:
         h, w = image.shape[:2]
+        alert, extra = self._targets  # a consistent pair, even if the page changes them meanwhile
         full = self._run(image)
-        found = self._best(full, self.objects, self.confidence)
+        found = self._best(full, alert)
         if found is not None:
             return found
         small = near is not None and not (near[2] - near[0] > 0.5 and near[3] - near[1] > 0.5)
         if small:  # some room around the movement, at least a third of the picture
             crop, frame = self._crop(image, near, 2.5, 1 / 3, square=False)
-            found = self._uncrop(self._best(self._run(crop), self.objects, self.confidence), frame, w, h)
+            found = self._uncrop(self._best(self._run(crop), alert), frame, w, h)
             if found is not None:
                 return found
-        if not self.extra:
+        if not extra:
             return None
-        found = self._best(full, self.extra, self.extra_confidence)
+        found = self._best(full, extra)
         if found is None and small:  # tight zoom: a bird is a few dozen pixels in the full picture
             crop, frame = self._crop(image, near, 2.0, 0.12, square=True)
-            found = self._uncrop(self._best(self._run(crop), self.extra, self.extra_confidence), frame, w, h)
+            found = self._uncrop(self._best(self._run(crop), extra), frame, w, h)
         if found is not None and near is not None and not overlaps(found.box, near):
             return None  # the model is less sure of these: it must be where the movement is
         return found
@@ -1453,17 +1471,105 @@ class ClipRecorder:
             clip[2](tuple(clip[1]))
 
 
+DETECTORS = ("motion", "person", "bird", "dog", "cat")  # what the settings page can switch
+SENSITIVITY = ("low", "normal", "high")
+SENS_FACTOR = {"low": 1.35, "normal": 1.0, "high": 0.65}  # times the bar a detector has to pass: higher = less sensitive
+
+
+class Settings:
+    """What the admin changes on the web page while the service runs: which detectors are on, and how
+    sensitive each one is. The env file gives the starting values (OBJECTS, RECORD_OBJECTS, OBJECT_CHECK,
+    MIN_AREA, ...); changes are kept in the database and win from then on.
+
+    motion  plain movement that no detector recognised: an alert "Motion detected"
+    person  alert, with a picture, a GIF and a video (OBJECTS)
+    bird, dog, cat   a recorded visit, no alert (RECORD_OBJECTS); or an alert when listed in OBJECTS
+
+    `version` goes up with every change, so the detection loop notices cheaply.
+    """
+
+    KEY = "detectors"
+
+    def __init__(self, cfg: Config, store: Optional[Store] = None):
+        self.cfg = cfg
+        self.store = store
+        self.version = 1
+        self._lock = threading.Lock()
+        self._d = {
+            "motion": {"on": cfg.object_check == "off", "sens": "normal"},
+            **{name: {"on": name in cfg.objects or name in cfg.record_objects, "sens": "normal"}
+               for name in DETECTORS[1:]},
+        }
+        saved = store.load_setting(self.KEY) if store is not None else None
+        if isinstance(saved, dict):
+            for name, values in saved.items():
+                if name in self._d and isinstance(values, dict):
+                    if isinstance(values.get("on"), bool):
+                        self._d[name]["on"] = values["on"]
+                    if values.get("sens") in SENSITIVITY:
+                        self._d[name]["sens"] = values["sens"]
+
+    def action(self, name: str) -> str:
+        """What a detector does when it sees something: alert, or record a visit."""
+        if name == "motion":
+            return "alert"
+        return "alert" if name == "person" or name in self.cfg.objects else "record"
+
+    def enabled(self, name: str) -> bool:
+        return self._d[name]["on"]
+
+    def sensitivity(self, name: str) -> str:
+        return self._d[name]["sens"]
+
+    def set(self, name: str, on: Optional[bool] = None, sens: Optional[str] = None, by: str = "") -> None:
+        if name not in self._d:
+            raise ValueError(f"unknown detector {name}")
+        if sens is not None and sens not in SENSITIVITY:
+            raise ValueError(f"sensitivity must be one of {', '.join(SENSITIVITY)}")
+        with self._lock:
+            if on is not None:
+                self._d[name]["on"] = bool(on)
+            if sens is not None:
+                self._d[name]["sens"] = sens
+            self.version += 1
+            snapshot = {n: dict(v) for n, v in self._d.items()}
+        if self.store is not None:
+            self.store.save_setting(self.KEY, snapshot, by)
+
+    def _confidence(self, name: str, base: float) -> float:
+        return round(min(0.99, max(0.05, base * SENS_FACTOR[self.sensitivity(name)])), 3)
+
+    def targets(self, action: str) -> dict:
+        """The objects to look for with this action, name -> confidence needed."""
+        base = self.cfg.object_confidence if action == "alert" else self.cfg.visit_confidence
+        return {n: self._confidence(n, base) for n in DETECTORS[1:]
+                if self.enabled(n) and self.action(n) == action}
+
+    def bar(self, name: str) -> float:
+        """How sure the model has to be before this detector counts."""
+        return self._confidence(name, self.cfg.object_confidence if self.action(name) == "alert"
+                                else self.cfg.visit_confidence)
+
+    def min_area(self) -> float:
+        """Smallest moving part of the picture (percent) that counts as movement."""
+        return round(min(100.0, max(0.1, self.cfg.min_area * SENS_FACTOR[self.sensitivity("motion")])), 3)
+
+    def public(self) -> dict:
+        return {n: {"on": self.enabled(n), "sens": self.sensitivity(n), "action": self.action(n)} for n in DETECTORS}
+
+
 @dataclass
 class Recording:
     """A video being recorded: an alert (until the movement stops) or a visit (while the visitor is seen)."""
 
-    kind: str           # "alert" or "visit"
+    kind: str           # "alert", "visit" or "manual" (the record button)
     base: Path          # where it ends up, without suffix: 2026-11-10_073012 (.mp4, .jpg, .json)
     label: str
     confidence: float
     start: float        # clock times
     until: float
     event: Optional[Event] = None
+    hold: float = 0.0   # a record request on the web page: film at least until then, whatever VIDEO_MAX says
 
 
 class Watcher:
@@ -1472,8 +1578,9 @@ class Watcher:
     def __init__(self, cfg: Config, camera, mailer: Mailer,
                  clock: Callable = time.monotonic, now: Callable = datetime.now,
                  control: Optional["Control"] = None, slack: Optional["SlackNotifier"] = None,
-                 check: Optional[ObjectCheck] = None):
+                 check: Optional[ObjectCheck] = None, settings: Optional[Settings] = None):
         self.cfg = cfg
+        self.settings = settings if settings is not None else Settings(cfg)
         self.camera = camera
         self.mailer = mailer
         self.control = control
@@ -1481,12 +1588,14 @@ class Watcher:
         self.check = check
         self.last_score = 0.0  # moving part of the picture in percent, for the meter on the web page
         self.video = getattr(camera, "video", None)  # VideoBuffer, or None: no videos
-        self.visits = self.video is not None and check is not None and bool(cfg.record_objects)
         self.alert_videos = self.video is not None and cfg.alert_video
         self.rec: Optional[Recording] = None
-        # birds are small: with visits on, smaller movements are looked at too (the check decides)
-        min_area = min(cfg.min_area, cfg.record_min_area) if self.visits else cfg.min_area
-        self.detector = MotionDetector(min_area, cfg.max_area, cfg.frames, cfg.mask)
+        self.manual_until = 0.0              # clock time the record button's video runs until (0: none)
+        self._manual: Optional[float] = None  # a request from the web page: seconds, waiting for the loop
+        self._manual_lock = threading.Lock()
+        self.detector = MotionDetector(cfg.min_area, cfg.max_area, cfg.frames, cfg.mask)
+        self._applied = 0
+        self._apply()
         # the animated GIF around the alert, for the mail (CLIP_*)
         self.recorder = ClipRecorder(cfg.clip_before, cfg.clip_after, cfg.clip_fps) if cfg.clip_width else None
         self._clock = clock
@@ -1496,27 +1605,52 @@ class Watcher:
         self._last_check: Optional[float] = None
         self._was_paused = False
 
+    def _apply(self) -> None:
+        """Take over the detector settings from the settings page (cheap when nothing changed)."""
+        s = self.settings
+        if s.version == self._applied:
+            return
+        self._applied = s.version
+        alert, record = s.targets("alert"), s.targets("record")
+        if self.check is not None:
+            self.check.set_targets(alert, record)
+        self._record_on = bool(record) and self.video is not None and self.check is not None
+        # without an object check every movement is an alert, whatever the switch says
+        self._motion_on = s.enabled("motion") or self.check is None
+        self._min_area = s.min_area()
+        # birds are small: with visits on, smaller movements are looked at too (the check decides)
+        self.detector.min_area = min(self._min_area, self.cfg.record_min_area) if self._record_on else self._min_area
+        log.info("detectors: motion %s (%.1f%%), %s", "on" if self._motion_on else "off", self._min_area,
+                 ", ".join(f"{n} {c:.2f}" for n, c in {**alert, **record}.items()) or "no objects")
+
+    @property
+    def visits(self) -> bool:
+        """Whether visitors (bird, dog, cat) are recorded right now."""
+        return self._record_on
+
     @property
     def visit(self) -> Optional[Recording]:
-        """The visit being recorded, if any (for the web page)."""
-        return self.rec if self.rec is not None and self.rec.kind == "visit" else None
+        """The visit or record-button video being made, if any (for the web page)."""
+        return self.rec if self.rec is not None and self.rec.kind in ("visit", "manual") else None
 
     def step(self) -> Optional[Path]:
+        self._apply()
+        t = self._clock()
+        self._start_manual(t)
+        # the video lags VIDEO_BEFORE seconds behind (it starts that early), so it is closed that much later
+        if self.rec is not None and t >= self.rec.until + self.cfg.video_before:
+            self._finish(t)
         if self.control is not None and self.control.paused:
             if not self._was_paused:
                 log.info("detection paused")
                 self._was_paused = True
-                self.flush()
+                self.flush(keep_manual=True)
             self.last_score = 0.0
             return None  # frames are not even read
         if self._was_paused:
             log.info("detection resumed")
             self._was_paused = False
             self.detector.reset()  # the background is stale
-        t = self._clock()
-        # the video lags VIDEO_BEFORE seconds behind (it starts that early), so it is closed that much later
-        if self.rec is not None and t >= self.rec.until + self.cfg.video_before:
-            self._finish(t)
         grab = self.recorder is not None and self.recorder.due(t)
         if grab:
             self.camera.color_width = self.cfg.clip_width
@@ -1559,17 +1693,20 @@ class Watcher:
             except Exception as exc:  # a failing check must not silence the alarm
                 log.error("object check failed (%s); alerting anyway", exc)
             else:
-                if found is not None and found.label in self.cfg.record_objects:
+                if found is not None and self.settings.action(found.label) == "record":
                     self._seen_visitor(t, path, found)
                     return None
                 if found is None:
-                    if result.area >= self.cfg.min_area:  # smaller ones are only looked at for visitors
-                        log.info("movement over %.1f%% of the picture, but no %s seen: no alert",
-                                 result.area, " or ".join(self.check.objects))
-                    else:
+                    if result.area < self._min_area:  # smaller ones are only looked at for visitors
                         log.debug("small movement (%.1f%%), nothing recognised", result.area)
-                    self._reject(path)
-                    return None
+                        self._reject(path)
+                        return None
+                    if not self._motion_on:
+                        log.info("movement over %.1f%% of the picture, but no %s seen: no alert",
+                                 result.area, " or ".join(self.check.objects) or "object")
+                        self._reject(path)
+                        return None
+                    # plain movement, and "motion" is switched on: an alert without a label
         if cooldown:  # a person again, within the cooldown: no new alert
             log.debug("%s seen again (%.1f%%), cooldown active", found.label if found else "movement", result.area)
             path.unlink(missing_ok=True)
@@ -1617,6 +1754,8 @@ class Watcher:
         cfg = self.cfg
         base = event.path.with_suffix("")
         rec = self.rec
+        if rec is not None and rec.kind == "manual":
+            return False  # the record button's video goes on as it is; the alert is the picture and the GIF
         if rec is not None:  # a visit was being filmed: it becomes the alert video
             rec.base.with_suffix(".jpg").unlink(missing_ok=True)
             rec.kind, rec.base, rec.event = "alert", base, event
@@ -1634,7 +1773,55 @@ class Watcher:
 
     def _extend(self, t: float) -> None:
         rec = self.rec
-        rec.until = min(rec.start + self.cfg.video_max, max(rec.until, t + self.cfg.video_after))
+        if rec.kind == "manual":
+            return  # exactly as long as it was asked for
+        rec.until = max(rec.hold, min(rec.start + self.cfg.video_max, max(rec.until, t + self.cfg.video_after)))
+
+    # ---- the record button on the web page
+    def request_record(self, seconds: int) -> Optional[str]:
+        """Called from the web thread. Returns why it cannot be done, or None when the loop will start it."""
+        if self.video is None:
+            return "videos are not available on this camera (see the log: python3-av, ALERT_VIDEO, RECORD_BUTTON)"
+        with self._manual_lock:
+            if self._manual is not None or self.manual_until > self._clock():
+                return "already recording"
+            self._manual = float(seconds)
+        return None
+
+    def manual_state(self) -> dict:
+        with self._manual_lock:
+            pending = self._manual is not None
+        left = max(0.0, self.manual_until - self._clock())
+        return {"state": "starting" if pending else "recording" if left > 0 else "idle", "remaining": round(left, 1)}
+
+    def _start_manual(self, t: float) -> None:
+        with self._manual_lock:
+            seconds, self._manual = self._manual, None
+        if seconds is None or self.video is None:
+            return
+        until = t + seconds
+        if self.rec is not None:  # an alert or a visit is being filmed: it just goes on for at least as long
+            self.rec.hold = max(self.rec.hold, until)
+            self.rec.until = max(self.rec.until, until)
+            self.manual_until = until
+            log.info("record button: the %s video now runs for at least %d s", self.rec.kind, seconds)
+            return
+        stamp = self._now()
+        visit_dir = self.cfg.image_dir / "visits"
+        base = visit_dir / f"{stamp:%Y-%m-%d_%H%M%S}"
+        try:
+            visit_dir.mkdir(exist_ok=True)
+            self.video.open(base.with_suffix(".mp4"))
+        except Exception as exc:
+            log.error("could not start the recording: %s", exc)
+            return
+        try:
+            self.camera.capture(base.with_suffix(".jpg"))  # the thumbnail
+        except Exception as exc:
+            log.debug("no thumbnail for %s: %s", base.name, exc)
+        self.rec = Recording("manual", base, "manual", 1.0, t, until, hold=until)
+        self.manual_until = until
+        log.info("recording %s.mp4 for %d s (record button)", base.name, seconds)
 
     # ---- visits (RECORD_OBJECTS): a video, no alert
     def _seen_visitor(self, t: float, path: Path, found: Found) -> None:
@@ -1660,6 +1847,8 @@ class Watcher:
 
     def _finish(self, t: float) -> None:
         rec, self.rec = self.rec, None
+        if rec.hold:
+            self.manual_until = 0.0
         # the video covers start - VIDEO_BEFORE .. until (or less, when closed early)
         seconds = round(min(t - self.cfg.video_before, rec.until) - rec.start + self.cfg.video_before)
         try:
@@ -1679,13 +1868,17 @@ class Watcher:
             rec.base.with_suffix(".jpg").unlink(missing_ok=True)
             return
         self._notes(rec.base, label=rec.label, confidence=round(rec.confidence, 2), seconds=seconds)
-        log.info("%s visit saved: %s (about %d s, %.1f MB)", rec.label, video.name, seconds, video.stat().st_size / 1e6)
+        log.info("%s video saved: %s (about %d s, %.1f MB)", "manual" if rec.kind == "manual" else f"{rec.label} visit",
+                 video.name, seconds, video.stat().st_size / 1e6)
+        if rec.kind == "manual":
+            self.manual_until = 0.0
 
-    def flush(self) -> None:
-        """Send alerts whose GIF is still being made, and finish a video now (pause, shutdown)."""
+    def flush(self, keep_manual: bool = False) -> None:
+        """Send alerts whose GIF is still being made, and finish a video now (pause, shutdown).
+        Pausing detection does not stop a recording that was asked for with the record button."""
         if self.recorder is not None:
             self.recorder.flush()
-        if self.rec is not None:
+        if self.rec is not None and not (keep_manual and self.rec.hold):
             self._finish(self._clock())
 
     def _reject(self, path: Path) -> None:
@@ -1741,7 +1934,7 @@ class Store:
     One connection, shared by the web threads and the detection loop behind a lock; WAL mode, so reads
     do not wait for writes."""
 
-    VERSION = 2
+    VERSION = 3
     SCHEMA = (
         """CREATE TABLE events (
              id INTEGER PRIMARY KEY,
@@ -1789,6 +1982,11 @@ class Store:
              ip TEXT,
              action TEXT NOT NULL,              -- login, login_failed, logout, delete, cleanup, detection, ...
              detail TEXT)""",
+        """CREATE TABLE settings (
+             key TEXT PRIMARY KEY,              -- what the settings page changed: detectors, ...
+             value TEXT NOT NULL,               -- JSON
+             changed_at TEXT NOT NULL,
+             changed_by TEXT)""",
     )
 
     def __init__(self, path: Path):
@@ -1826,6 +2024,12 @@ class Store:
                 db.execute("ALTER TABLE files ADD COLUMN deleted_by TEXT")
                 db.execute("PRAGMA user_version=2")
             log.info("database updated to version 2: %s", self.path)
+        if version < 3:  # 3: settings changed on the web page
+            with self.tx() as db:
+                db.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, "
+                           "changed_at TEXT NOT NULL, changed_by TEXT)")
+                db.execute("PRAGMA user_version=3")
+            log.info("database updated to version 3: %s", self.path)
 
     @contextmanager
     def tx(self):
@@ -2058,6 +2262,23 @@ class Store:
         with self.tx() as db:
             db.execute("DELETE FROM sessions WHERE token = ?", (token_hash(token),))
 
+    # ---- settings
+    def load_setting(self, key: str):
+        rows = self.rows("SELECT value FROM settings WHERE key = ?", (key,))
+        try:
+            return json.loads(rows[0]["value"]) if rows else None
+        except ValueError:
+            return None
+
+    def save_setting(self, key: str, value, by: str = "") -> None:
+        with self.tx() as db:
+            db.execute("INSERT INTO settings (key, value, changed_at, changed_by) VALUES (?, ?, ?, ?) "
+                       "ON CONFLICT(key) DO UPDATE SET value = excluded.value, changed_at = excluded.changed_at, "
+                       "changed_by = excluded.changed_by", (key, json.dumps(value), self.now(), by or None))
+
+    def admins(self) -> int:
+        return self.rows("SELECT COUNT(*) AS n FROM users WHERE role = 'admin'")[0]["n"]
+
     # ---- audit
     def audit(self, action: str, user: str = "", ip: str = "", detail: str = "") -> None:
         try:
@@ -2259,9 +2480,18 @@ class App:
     """What the web console can see and change."""
 
     def __init__(self, cfg: Config, control: Control, backend: str = "", names_ttl: float = 2.0,
-                 objects: tuple = (), store: Optional[Store] = None):
+                 objects: tuple = (), store: Optional[Store] = None, settings: Optional[Settings] = None):
         self.cfg = cfg
         self.store = store or Store(cfg.db_file)
+        self.settings = settings or Settings(cfg, self.store)
+        self.can_record = False                       # the record button works (set by the detection loop)
+        self.record_request: Optional[Callable] = None  # seconds -> None, or why not
+        self.manual: dict = {"state": "idle", "remaining": 0.0}
+        self.model_note = "object check is off"       # for the validation panel
+        self.frame_checker: Optional[Callable] = None  # runs the detectors on the camera picture now
+        self._jobs: deque = deque()                   # work for the detection thread, which owns the camera
+        self._job_lock = threading.Lock()
+        self._busy = threading.Lock()
         self._failures: dict = {}        # ip or user name -> times of failed logins (lockout)
         self._dir_marks: dict = {}       # folder -> mtime of the folder at the last sync
         self._sync_lock = threading.Lock()
@@ -2296,7 +2526,8 @@ class App:
         return {
             "detection": "paused" if self.control.paused else "on",
             "score": round(self.score, 2),
-            "threshold": cfg.min_area,
+            "threshold": self.settings.min_area(),
+            "record": {"available": self.can_record, "seconds": cfg.record_seconds, **self.manual},
             "check": {"enabled": bool(self.objects), "objects": list(self.objects)},
             "visits": {"enabled": bool(self.record), "objects": list(self.record), "recording": self.visiting,
                        "today": self._visits_today(), "last": self._last_visit()},
@@ -2313,6 +2544,128 @@ class App:
             "host": socket.gethostname(),
             "slack": {"enabled": bool(cfg.slack_webhook), "channel": cfg.slack_channel},
         }
+
+    # ---- the settings page (admin only)
+    def run_job(self, job: Callable, timeout: float = 25.0):
+        """Run `job` on the detection thread (it owns the camera) and wait for the answer."""
+        done = threading.Event()
+        box: dict = {}
+        with self._job_lock:
+            self._jobs.append((job, box, done))
+        if not done.wait(timeout):
+            raise TimeoutError("the camera did not answer in time")
+        if "error" in box:
+            raise box["error"]
+        return box["result"]
+
+    def run_jobs(self) -> None:
+        """Called by the detection loop, every round."""
+        while True:
+            with self._job_lock:
+                if not self._jobs:
+                    return
+                job, box, done = self._jobs.popleft()
+            try:
+                box["result"] = job()
+            except Exception as exc:  # handed to the web thread
+                box["error"] = exc
+            done.set()
+
+    def health(self) -> list:
+        """What the validation panel shows without doing anything: is everything this needs in place?"""
+        cfg = self.cfg
+        disk = self.disk()
+        free = disk["free"] / 1e9 if disk else None
+        return [
+            {"name": "Camera", "ok": bool(self.backend), "detail": self.backend or "no camera"},
+            {"name": "Object model", "ok": bool(self.objects) or bool(self.record) or self.frame_checker is not None,
+             "detail": self.model_note},
+            {"name": "Video recording", "ok": self.can_record,
+             "detail": "the record button and visit videos work" if self.can_record
+             else "no video encoder (python3-av) or RECORD_BUTTON=no"},
+            {"name": "Mail", "ok": bool(cfg.smtp_host and cfg.mail_to),
+             "detail": f"{cfg.smtp_host} to {', '.join(cfg.mail_to)}"},
+            {"name": "Slack", "ok": bool(cfg.slack_webhook),
+             "detail": (cfg.slack_channel or "webhook set") if cfg.slack_webhook else "not set up (SLACK_WEBHOOK_URL)"},
+            {"name": "Login", "ok": cfg.login, "detail": f"{len(self.store.users())} users" if cfg.login else "LOGIN=no: everyone is an admin"},
+            {"name": "Disk", "ok": free is None or free > 1.0, "detail": f"{free:.1f} GB free" if free is not None else "unknown"},
+        ]
+
+    def settings_page(self, me: str) -> dict:
+        s = self.settings
+        return {
+            "me": me,
+            "detection": "paused" if self.control.paused else "on",
+            "detectors": s.public(),
+            "sensitivity": list(SENSITIVITY),
+            "check": {"available": self.frame_checker is not None, "note": self.model_note},
+            "users": [{"name": u["name"], "role": u["role"], "created": u["created_at"], "last_login": u["last_login"]}
+                      for u in self.store.users()],
+            "health": self.health(),
+        }
+
+    def change_user(self, action: str, form: dict, me: str) -> dict:
+        """add / remove / password. Raises ValueError with a message for the page."""
+        name = form.get("name", [""])[0].strip()
+        password = form.get("password", [""])[0]
+        store = self.store
+        if action == "add":
+            role = form.get("role", ["viewer"])[0]
+            if role not in ("admin", "viewer"):
+                raise ValueError("the role is admin or viewer")
+            if not 8 <= len(password) <= 200:
+                raise ValueError("use a password of 8 to 200 characters")
+            try:
+                store.add_user(name, password, role)
+            except ConfigError as exc:
+                raise ValueError(str(exc)) from None
+            return {"added": name}
+        users = {u["name"].lower(): u for u in store.users()}
+        user = users.get(name.lower())
+        if user is None:
+            raise ValueError(f"there is no user {name}")
+        if action == "remove":
+            if user["name"].lower() == me.lower():
+                raise ValueError("you cannot remove the login you are using")
+            if user["role"] == "admin" and store.admins() <= 1:
+                raise ValueError("this is the last admin")
+            store.delete_user(user["name"])
+            return {"removed": user["name"]}
+        if action == "password":
+            if not 8 <= len(password) <= 200:
+                raise ValueError("use a password of 8 to 200 characters")
+            store.set_password(user["name"], password)
+            return {"changed": user["name"], "relogin": user["name"].lower() == me.lower()}
+        raise ValueError("unknown action")
+
+    def validate(self, what: str) -> dict:
+        """The tests of the validation panel. One at a time: they send mail, use the camera, take seconds."""
+        if not self._busy.acquire(blocking=False):
+            raise ValueError("another test is still running")
+        try:
+            began = time.monotonic()
+            if what == "mail":
+                send_message(self.cfg, build_message(self.cfg, subject="homeSec test mail",
+                                                     body=f"If you read this, homeSec on {socket.gethostname()} can send mail."))
+                detail = f"test mail sent to {', '.join(self.cfg.mail_to)}"
+            elif what == "slack":
+                if not self.cfg.slack_webhook:
+                    raise ValueError("SLACK_WEBHOOK_URL is not set")
+                post_slack(self.cfg, f":white_check_mark: homeSec test message from `{socket.gethostname()}`")
+                detail = "test message posted to Slack"
+            elif what == "detectors":
+                if self.frame_checker is None:
+                    raise ValueError(f"the object check is not available: {self.model_note}")
+                result = self.run_job(self.frame_checker)
+                result["took"] = round(time.monotonic() - began, 1)
+                return result
+            else:
+                raise ValueError("unknown test")
+            return {"ok": True, "detail": detail, "took": round(time.monotonic() - began, 1)}
+        except OSError as exc:  # mail and Slack errors
+            return {"ok": False, "detail": str(exc) or exc.__class__.__name__, "took": round(time.monotonic() - began, 1)}
+        finally:
+            self._busy.release()
 
     DISK_TTL = 30.0  # seconds; counting the files every status poll would be wasteful
 
@@ -2837,8 +3190,8 @@ def make_handler(app: App):
             self.end_headers()
             self.wfile.write(body)
 
-        def _json(self, data) -> None:
-            self._send(200, json.dumps(data).encode(), "application/json")
+        def _json(self, data, code: int = 200) -> None:
+            self._send(code, json.dumps(data).encode(), "application/json")
 
         def _host_ok(self) -> bool:
             if host_allowed(self.headers.get("Host", ""), cfg.web_allowed_hosts):
@@ -2876,6 +3229,12 @@ def make_handler(app: App):
                 return self._json(app.stats())
             if path == "/api/system":
                 return self._json(app.system.snapshot())
+            if path in ("/api/settings", "/check.jpg"):  # the settings page: admins only
+                if self.user["role"] != "admin":
+                    return self._send(403, b"this login can only watch")
+                if path == "/check.jpg":
+                    return self._file(cfg.image_dir / ".check.jpg", "homesec_check.jpg", False)
+                return self._json(app.settings_page(self.user["name"]))
             if path.startswith("/rejected/"):
                 name = path[len("/rejected/"):]
                 if not EVENT_NAME.match(name):
@@ -3013,12 +3372,16 @@ def make_handler(app: App):
             path = urlparse(self.path).path
             if path == "/api/login":
                 return self._login(length)
-            if path not in ("/api/detection", "/api/events/delete", "/api/visits/delete", "/api/files/delete",
-                            "/api/cleanup", "/api/logout"):
+            known = ("/api/detection", "/api/events/delete", "/api/visits/delete", "/api/files/delete",
+                     "/api/cleanup", "/api/logout", "/api/record", "/api/settings")
+            settings_route = path.startswith(("/api/users/", "/api/validate/"))
+            if path not in known and not settings_route:
                 return self._send(404, b"not found")
-            if not 0 <= length <= 100:
+            if not 0 <= length <= (600 if settings_route or path in ("/api/record", "/api/settings") else 100):
                 return self._send(400, b"bad request")
-            form = parse_qs(self.rfile.read(length).decode("ascii", "replace"))
+            body = self.rfile.read(length)
+            # passwords are text: UTF-8, not ASCII
+            form = parse_qs(body.decode("utf-8" if path.startswith("/api/users/") else "ascii", "replace"))
             if not self._signed_in():
                 return self._send(401, b"please log in")
             if path == "/api/logout":
@@ -3029,6 +3392,14 @@ def make_handler(app: App):
                 return self._redirect("/login?e=out", self._session_cookie("", 0))
             if self.user["role"] != "admin":
                 return self._send(403, b"this login can only watch")
+            if path == "/api/record":
+                return self._record(form)
+            if path == "/api/settings":
+                return self._setting(form)
+            if path.startswith("/api/users/"):
+                return self._users(path[len("/api/users/"):], form)
+            if path.startswith("/api/validate/"):
+                return self._validate(path[len("/api/validate/"):])
             if path == "/api/files/delete":
                 folder, stem = form.get("folder", [""])[0], form.get("stem", [""])[0]
                 if folder not in FOLDERS or not STEM.match(stem):
@@ -3091,6 +3462,66 @@ def make_handler(app: App):
             status = app.status()
             status["user"] = {"name": self.user["name"], "role": self.user["role"], "login": cfg.login}
             self._json(status)
+
+        def _status_json(self) -> dict:
+            status = app.status()
+            status["user"] = {"name": self.user["name"], "role": self.user["role"], "login": cfg.login}
+            return status
+
+        def _record(self, form: dict) -> None:
+            """The "Motion detected" button: film for 15..180 s, in steps of 15."""
+            try:
+                seconds = int(form.get("seconds", [""])[0])
+            except ValueError:
+                return self._send(400, b"bad request")
+            if seconds % 15 or not 15 <= seconds <= 180:
+                return self._send(400, b"bad request")
+            if not app.can_record or app.record_request is None:
+                return self._json({"error": "this camera cannot record video (see Settings > Validation)"}, 503)
+            problem = app.record_request(seconds)
+            if problem:
+                return self._json({"error": problem}, 409)
+            log.info("record button pressed by %s: %d s (%s)", self.user["name"] or "everyone", seconds, self._ip())
+            self._audit("record", f"{seconds} s")
+            app.manual = {"state": "starting", "remaining": float(seconds)}  # until the loop has started it
+            self._json(self._status_json())
+
+        def _setting(self, form: dict) -> None:
+            name = form.get("detector", [""])[0]
+            on = {"on": True, "off": False}.get(form.get("on", [""])[0])
+            sens = form.get("sens", [""])[0] or None
+            if name not in DETECTORS or (on is None and sens is None):
+                return self._send(400, b"bad request")
+            try:
+                app.settings.set(name, on, sens, self.user["name"])
+            except ValueError as exc:
+                return self._json({"error": str(exc)}, 400)
+            detail = f"{name} " + " ".join(x for x in (("on" if on else "off") if on is not None else "", f"sensitivity {sens}" if sens else "") if x)
+            log.info("setting changed from the web page: %s (%s, %s)", detail, self.user["name"], self._ip())
+            self._audit("setting", detail)
+            self._json(app.settings_page(self.user["name"]))
+
+        def _users(self, action: str, form: dict) -> None:
+            try:
+                result = app.change_user(action, form, self.user["name"])
+            except ValueError as exc:
+                return self._json({"error": str(exc)}, 400)
+            log.info("users: %s %s by %s (%s)", action, result.get("added") or result.get("removed") or result.get("changed"),
+                     self.user["name"], self._ip())
+            self._audit(f"user_{action}", str(result.get("added") or result.get("removed") or result.get("changed")))
+            page = app.settings_page(self.user["name"])
+            page["result"] = result
+            self._json(page)
+
+        def _validate(self, what: str) -> None:
+            try:
+                result = app.validate(what)
+            except ValueError as exc:
+                return self._json({"ok": False, "detail": str(exc)}, 400)
+            except TimeoutError as exc:
+                return self._json({"ok": False, "detail": str(exc)}, 504)
+            self._audit("validate", what)
+            self._json(result)
 
         def _login(self, length: int) -> None:
             if not 0 <= length <= 600:
@@ -3210,6 +3641,42 @@ def start_web(app: App):
 # --------------------------------------------------------------------------- commands
 
 
+def make_frame_checker(cfg: Config, camera, check: ObjectCheck, app: App, watcher: Watcher) -> Callable:
+    """The settings page's "check now": look at the camera picture with every detector and report how sure
+    each one is. Runs on the detection thread, which owns the camera."""
+    cv2 = check._cv2
+    names = ("person", "bird", "dog", "cat")
+
+    def run() -> dict:
+        path = cfg.image_dir / ".check.jpg"
+        camera.capture(path)
+        image = cv2.imread(str(path))
+        if image is None:
+            raise OSError("cannot read the camera picture")
+        found = []
+        for name, score, box in check.scan(image, names):
+            bar = app.settings.bar(name)
+            seen = score >= bar
+            found.append({"name": name, "score": round(score, 3), "bar": bar, "on": app.settings.enabled(name),
+                          "action": app.settings.action(name), "seen": seen})
+            if seen and box is not None:  # draw what it found
+                h, w = image.shape[:2]
+                a, b = (int(box[0] * w), int(box[1] * h)), (int(box[2] * w), int(box[3] * h))
+                cv2.rectangle(image, a, b, (191, 212, 45), max(2, w // 400))
+                cv2.putText(image, f"{name} {score:.0%}", (a[0], max(20, a[1] - 8)), cv2.FONT_HERSHEY_SIMPLEX,
+                            max(0.6, w / 1600), (191, 212, 45), max(2, w // 700))
+        scale = 960 / image.shape[1]
+        if scale < 1:
+            image = cv2.resize(image, (960, int(image.shape[0] * scale)))
+        cv2.imwrite(str(path), image, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        return {"ok": True, "at": f"{datetime.now():%H:%M:%S}", "picture": f"/check.jpg?t={int(time.time())}",
+                "motion": {"score": round(watcher.last_score, 1), "bar": app.settings.min_area(),
+                           "on": app.settings.enabled("motion") or check is None},
+                "objects": found}
+
+    return run
+
+
 def cmd_run(cfg: Config) -> int:
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -3234,14 +3701,24 @@ def cmd_run(cfg: Config) -> int:
     try:
         camera.start()
         server = start_web(app)
-        watcher = Watcher(cfg, camera, mailer, control=control, slack=slack, check=check)
+        watcher = Watcher(cfg, camera, mailer, control=control, slack=slack, check=check, settings=app.settings)
+        app.can_record = cfg.manual_record and watcher.video is not None
+        app.record_request = watcher.request_record
+        if check is not None:
+            app.frame_checker = make_frame_checker(cfg, camera, check, app, watcher)
+            app.model_note = f"{cfg.object_model.name} loaded"
+        elif cfg.object_check == "off":
+            app.model_note = "OBJECT_CHECK=off"
+        else:
+            app.model_note = "not available (see the log: OpenCV or the model file is missing)"
         if watcher.alert_videos:
             log.info("alert videos on: from %.0f s before an alert until %.0f s after the movement stopped "
                      "(at most %.0f s)", cfg.video_before, cfg.video_after, cfg.video_max)
         if watcher.visits:
-            app.record = cfg.record_objects
-            log.info("recording visits of %s (%.0f s before to %.0f s after, %.0f fps)", ", ".join(cfg.record_objects),
+            log.info("recording visits of %s (%.0f s before to %.0f s after, %.0f fps)", ", ".join(check.extra),
                      cfg.video_before, cfg.video_after, cfg.video_fps)
+        if app.can_record:
+            log.info("record button on: 15 to 180 s videos from the console")
         log.info("watching for movement (%.1f fps, min. area %.1f%%, cooldown %ds), mailing to %s%s",
                  cfg.fps, cfg.min_area, cfg.cooldown, ", ".join(cfg.mail_to), " and posting to Slack" if slack else "")
         interval = 1.0 / cfg.fps
@@ -3257,6 +3734,10 @@ def cmd_run(cfg: Config) -> int:
             watcher.step()
             app.score = watcher.last_score
             app.visiting = watcher.visit.label if watcher.visit else ""
+            app.objects = check.objects if check else ()
+            app.record = check.extra if watcher.visits and check else ()
+            app.manual = watcher.manual_state()
+            app.run_jobs()
             if live is not None and app.hub.viewers and not watched:
                 live.last_sent = time.monotonic()  # someone started watching: give the feed 3 s
             watched = app.hub.viewers > 0

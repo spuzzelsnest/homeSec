@@ -13,7 +13,8 @@
     'lightbox-download', 'lightbox-clip', 'lightbox-delete', 'lightbox-video', 'disk', 'disk-free', 'disk-jpg',
     'disk-gif', 'disk-mp4', 'disk-rest', 'disk-other', 'disk-detail', 'disk-kind-jpg', 'disk-kind-gif',
     'disk-kind-mp4', 'tab-people', 'tab-birds', 'tab-all', 'tab-birds-label', 'count-people', 'count-birds',
-    'count-all', 'older', 'newer', 'latest', 'strip',
+    'count-all', 'older', 'newer', 'latest', 'strip', 'record', 'record-label', 'record-sub', 'record-seconds',
+    'record-value', 'record-note',
   ].map((id) => [camel(id), document.getElementById(id)]));
 
   const POLL_MS = 600;       // status refresh while the page is visible
@@ -122,6 +123,77 @@
       el.detectionLabel.textContent = 'Could not switch';
     } finally {
       el.detection.disabled = false;
+    }
+  });
+
+
+  // ---------- the record button ("Motion detected") and its slider
+  const REC_KEY = 'homesec.recordSeconds';
+  const recText = (s) => (s === 0 ? 'Off' : s < 60 ? `${s} s` : `${Math.floor(s / 60)} min${s % 60 ? ` ${s % 60} s` : ''}`);
+  let recSeconds = 30;
+  let recChosen = false;     // false until the visitor, or the browser's memory, has picked a time: then RECORD_SECONDS rules
+  try {
+    const raw = localStorage.getItem(REC_KEY);  // null when nothing was saved: Number(null) would be 0
+    const saved = raw === null || raw === '' ? NaN : Number(raw);
+    if (Number.isInteger(saved) && saved >= 0 && saved <= 180 && saved % 15 === 0) { recSeconds = saved; recChosen = true; }
+  } catch (err) { /* browser storage can be off: the slider then starts at 30 s */ }
+  el.recordSeconds.value = String(recSeconds);
+  let recNote = '';
+
+  function renderRecord() {
+    const r = status && status.record;
+    if (r && !recChosen) {
+      recSeconds = Math.min(180, Math.max(15, Math.round(r.seconds / 15) * 15));
+      el.recordSeconds.value = String(recSeconds);
+      recChosen = true;
+    }
+    let state = 'idle';
+    let label = 'Motion detected';
+    let sub = `Press to record ${recText(recSeconds)}`;
+    if (!r || !r.available) {
+      state = 'unavailable';
+      sub = 'Video recording is not available';
+    } else if (r.state === 'starting' || r.state === 'recording') {
+      state = 'recording';
+      label = 'Recording…';
+      sub = r.state === 'starting' ? 'Starting…' : `${Math.ceil(r.remaining)} s left`;
+    } else if (recSeconds === 0) {
+      state = 'off';
+      sub = 'Move the slider to set a time';
+    }
+    el.record.dataset.state = state;
+    el.record.disabled = state !== 'idle';
+    el.recordLabel.textContent = label;
+    el.recordSub.textContent = sub;
+    el.recordSeconds.disabled = state === 'recording';
+    el.recordValue.textContent = recText(recSeconds);
+    el.recordNote.hidden = !recNote;
+    el.recordNote.textContent = recNote;
+  }
+
+  el.recordSeconds.addEventListener('input', () => {
+    recSeconds = Number(el.recordSeconds.value);
+    recChosen = true;
+    try { localStorage.setItem(REC_KEY, String(recSeconds)); } catch (err) { /* not saved: fine */ }
+    renderRecord();
+  });
+
+  el.record.addEventListener('click', async () => {
+    if (!recSeconds) return;
+    recNote = '';
+    el.record.disabled = true;
+    try {
+      const response = await fetch('/api/record', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: `seconds=${recSeconds}`,
+      });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(body.error || `error ${response.status}`);
+      render(body);
+    } catch (err) {
+      recNote = err.message;
+      renderRecord();
     }
   });
 
@@ -609,6 +681,8 @@
     el.alerts.textContent = `Alerts → ${targets.join(' · ')}${only}`;
 
     updateVisits(s.visits);
+    renderRecord();
+    if (s.user && s.user.role === 'viewer' && view === 'settings') location.hash = '#live';
 
     const key = `${s.events_today}|${s.last_motion ? s.last_motion.name : ''}`;  // new alert: reload the slider
     if (key !== eventsKey) {
@@ -1211,8 +1285,243 @@
   }, 5000);
   $('kpi-log').addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openLog(); } });
 
-  // ---------- the tabs: #live, #files, #stats
-  const VIEWS = ['live', 'files', 'stats'];
+
+  // ---------- Settings (admins): detectors, users, validation
+  const DETECTOR_NAMES = {
+    motion: ['Normal motion', 'Movement that no detector recognises: an alert "Motion detected" with a picture.'],
+    person: ['People', 'person'],
+    bird: ['Birds', 'bird'],
+    dog: ['Dogs', 'dog'],
+    cat: ['Cats', 'cat'],
+  };
+  const SENS_NAMES = { low: 'Low', normal: 'Normal', high: 'High' };
+  let settingsData = null;
+
+  async function sendForm(url, fields) {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams(fields).toString(),
+    });
+    if (response.status === 401) window.location.href = '/login';
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(body.error || body.detail || `error ${response.status}`);
+    return body;
+  }
+
+  function message(node, text, kind) {
+    node.textContent = text || '';
+    node.className = `set-msg${kind ? ` ${kind}` : ''}`;
+  }
+
+  function node(tag, className, text) {
+    const n = document.createElement(tag);
+    if (className) n.className = className;
+    if (text !== undefined) n.textContent = text;
+    return n;
+  }
+
+  function switchButton(on, label, onChange, disabled) {
+    const b = node('button', 'switch');
+    b.type = 'button';
+    b.setAttribute('role', 'switch');
+    b.setAttribute('aria-checked', String(on));
+    b.setAttribute('aria-label', label);
+    b.disabled = Boolean(disabled);
+    b.addEventListener('click', async () => {
+      b.disabled = true;
+      try { await onChange(!on); } catch (err) { message($('set-note'), err.message, 'bad'); }
+      loadSettings();
+    });
+    return b;
+  }
+
+  function detectorRow(title, description, on, onChange, sens, onSens, disabled) {
+    const li = node('li', `set-row${on ? '' : ' off'}`);
+    li.append(switchButton(on, title, onChange, disabled));
+    const text = node('div');
+    text.append(node('span', 'set-name', title), node('span', 'set-desc', description));
+    li.append(text);
+    if (sens) {
+      const seg = node('div', 'seg');
+      seg.setAttribute('role', 'group');
+      seg.setAttribute('aria-label', `${title}: sensitivity`);
+      for (const level of settingsData.sensitivity) {
+        const b = node('button', '', SENS_NAMES[level]);
+        b.type = 'button';
+        b.setAttribute('aria-pressed', String(sens === level));
+        b.disabled = Boolean(disabled);
+        b.addEventListener('click', async () => {
+          try { await onSens(level); } catch (err) { message($('set-note'), err.message, 'bad'); }
+          loadSettings();
+        });
+        seg.append(b);
+      }
+      li.append(seg);
+    }
+    return li;
+  }
+
+  function renderSettings(data) {
+    settingsData = data;
+    const list = $('set-detectors');
+    list.replaceChildren();
+    const found = data.check.available;
+    list.append(detectorRow('Detection', 'The master switch: off, and nothing is watched or alerted.', data.detection === 'on',
+      async (on) => { await sendForm('/api/detection', { state: on ? 'on' : 'off' }); }, null, null, false));
+    for (const name of Object.keys(DETECTOR_NAMES)) {
+      const d = data.detectors[name];
+      if (!d) continue;
+      const [title, text] = DETECTOR_NAMES[name];
+      const description = name === 'motion' ? text
+        : d.action === 'alert' ? `An alert with a picture, a GIF and a video when a ${text} is seen.`
+          : `Records a video of every ${text} that visits. No alert.`;
+      const needsModel = name !== 'motion' && !found;
+      const alwaysOn = name === 'motion' && !found;  // without the model every movement is an alert
+      list.append(detectorRow(title, description, alwaysOn ? true : d.on && !needsModel,
+        async (on) => { await sendForm('/api/settings', { detector: name, on: on ? 'on' : 'off' }); },
+        d.sens, async (level) => { await sendForm('/api/settings', { detector: name, sens: level }); },
+        needsModel || alwaysOn));
+    }
+    message($('set-note'), found ? 'Sensitivity: Low needs more certainty before it reacts, High reacts sooner and gives more false alarms.'
+      : `People, birds, dogs and cats need the object model: ${data.check.note}. Every movement is an alert until it is there.`, '');
+
+    const users = $('set-users');
+    users.replaceChildren();
+    for (const u of data.users) users.append(userRow(u, data.me));
+
+    const health = $('set-health');
+    health.replaceChildren();
+    for (const h of data.health) {
+      const li = node('li', h.ok ? '' : 'bad');
+      li.append(node('i'));
+      const text = node('div');
+      text.append(node('b', '', h.name), node('small', '', h.detail));
+      li.append(text);
+      health.append(li);
+    }
+  }
+
+  function userRow(u, me) {
+    const li = node('li', 'set-row user-row');
+    const who = node('div', 'who');
+    const name = node('b', '', u.name);
+    const role = node('span', `role ${u.role}`, u.role);
+    who.append(name, role, node('span', 'set-desc', u.last_login ? `Last login ${u.last_login}` : 'Never logged in'));
+    const actions = node('div', 'user-actions');
+    const pw = node('button', 'tool', 'Password');
+    pw.type = 'button';
+    const remove = node('button', 'tool danger', 'Remove');
+    remove.type = 'button';
+    actions.append(pw, remove);
+    const form = node('form', 'pw-form');
+    form.hidden = true;
+    const input = node('input');
+    input.type = 'password';
+    input.minLength = 8;
+    input.maxLength = 200;
+    input.required = true;
+    input.placeholder = `New password for ${u.name} (8+ characters)`;
+    input.autocomplete = 'new-password';
+    input.setAttribute('aria-label', `New password for ${u.name}`);
+    const save = node('button', 'tool primary', 'Save');
+    save.type = 'submit';
+    form.append(input, save);
+    li.append(who, actions, form);
+    pw.addEventListener('click', () => { form.hidden = !form.hidden; if (!form.hidden) input.focus(); });
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try {
+        const result = await sendForm('/api/users/password', { name: u.name, password: input.value });
+        if (result.result && result.result.relogin) { window.location.href = '/login'; return; }
+        input.value = '';
+        form.hidden = true;
+        message($('users-msg'), `Password of ${u.name} changed. Its sessions are logged out.`, 'good');
+      } catch (err) {
+        message($('users-msg'), err.message, 'bad');
+      }
+    });
+    if (u.name.toLowerCase() === me.toLowerCase()) {
+      remove.hidden = true;  // you cannot remove the login you are using
+      who.append(node('span', 'set-desc', 'This is you'));
+    }
+    armable(remove, 'Remove?', async () => {
+      try {
+        await sendForm('/api/users/remove', { name: u.name });
+        message($('users-msg'), `${u.name} removed.`, 'good');
+      } catch (err) {
+        message($('users-msg'), err.message, 'bad');
+      }
+      loadSettings();
+    });
+    return li;
+  }
+
+  $('user-add').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fields = { name: $('user-add-name').value.trim(), password: $('user-add-password').value, role: $('user-add-role').value };
+    try {
+      await sendForm('/api/users/add', fields);
+      message($('users-msg'), `${fields.name} added as ${fields.role}.`, 'good');
+      $('user-add').reset();
+      loadSettings();
+    } catch (err) {
+      message($('users-msg'), err.message, 'bad');
+    }
+  });
+
+  async function loadSettings() {
+    try {
+      renderSettings(await getJSON('/api/settings'));
+    } catch (err) {
+      message($('set-note'), 'The settings could not be loaded (they are for admins).', 'bad');
+    }
+  }
+
+  async function validate(what, button, busy) {
+    const label = button.textContent;
+    button.disabled = true;
+    button.textContent = busy;
+    message($('val-msg'), '', '');
+    try {
+      const r = await sendForm(`/api/validate/${what}`, {});
+      if (what === 'detectors') showDetectorCheck(r);
+      else message($('val-msg'), `${r.detail} (${r.took} s)`, r.ok ? 'good' : 'bad');
+    } catch (err) {
+      message($('val-msg'), err.message, 'bad');
+    } finally {
+      button.disabled = false;
+      button.textContent = label;
+    }
+  }
+
+  function showDetectorCheck(r) {
+    $('val-result').hidden = false;
+    $('val-picture').src = r.picture;
+    const table = $('val-table');
+    table.replaceChildren();
+    const head = table.insertRow();
+    for (const h of ['Detector', 'Sure', 'Needs', 'Result']) head.append(Object.assign(document.createElement('th'), { textContent: h }));
+    const add = (name, sure, needs, seen, off) => {
+      const row = table.insertRow();
+      row.insertCell().textContent = name;
+      row.insertCell().textContent = sure;
+      row.insertCell().textContent = needs;
+      const cell = row.insertCell();
+      cell.textContent = off ? (seen ? 'seen, switched off' : 'switched off') : seen ? 'seen' : 'nothing';
+      if (seen && !off) cell.className = 'seen';
+    };
+    add('Motion', `${r.motion.score}%`, `${r.motion.bar}%`, r.motion.score >= r.motion.bar, !r.motion.on);
+    for (const o of r.objects) add(DETECTOR_NAMES[o.name][0], `${Math.round(o.score * 100)}%`, `${Math.round(o.bar * 100)}%`, o.seen, !o.on);
+    message($('val-msg'), `Checked at ${r.at} (${r.took} s). Boxes in the picture mark what passed its bar.`, 'good');
+  }
+
+  $('val-detectors').addEventListener('click', (e) => validate('detectors', e.currentTarget, 'Looking…'));
+  $('val-mail').addEventListener('click', (e) => validate('mail', e.currentTarget, 'Sending…'));
+  $('val-slack').addEventListener('click', (e) => validate('slack', e.currentTarget, 'Sending…'));
+
+  // ---------- the tabs: #live, #files, #stats, #settings
+  const VIEWS = ['live', 'files', 'stats', 'settings'];
   function showView(name) {
     view = VIEWS.includes(name) ? name : 'live';
     for (const v of VIEWS) {
@@ -1229,6 +1538,7 @@
     }
     if (view === 'files') loadFiles();
     if (view === 'stats') loadStats();
+    if (view === 'settings') loadSettings();
   }
   window.addEventListener('hashchange', () => showView(location.hash.slice(1)));
   showView(location.hash.slice(1));
