@@ -956,7 +956,20 @@ body.viewer .admin-only { display: none !important; }
 .health i { flex: none; width: 9px; height: 9px; border-radius: 50%; background: var(--ok); transform: translateY(-1px); }
 .health li.bad i { background: var(--warn); }
 .health small { display: block; color: var(--muted); font-size: 0.75rem; overflow-wrap: anywhere; }
-.validate-tools { display: flex; gap: 8px; flex-wrap: wrap; }
+/* wide screens: all checks on one line (they share the width), the buttons below; narrow: the grid above wraps */
+@media (min-width: 62rem) {
+  .health { display: flex; flex-wrap: nowrap; }
+  .health li { flex: 1 1 0; min-width: 0; padding: 8px 10px; gap: 8px; }
+  .health li > div { min-width: 0; }
+  .health li b { overflow-wrap: anywhere; }
+}
+.validate-tools { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+/* the result of a check: a box next to the buttons, coloured by outcome, gone while empty */
+#val-msg { flex: 1 1 18rem; min-width: 0; min-height: 0; padding: 8px 14px; border-radius: 10px; border: 1px solid var(--panel-edge);
+  background: #0d151e; font-size: 0.85rem; line-height: 1.35; overflow-wrap: anywhere; }
+#val-msg:empty { display: none; }
+#val-msg.good { border-color: rgba(52, 211, 153, 0.45); background: rgba(52, 211, 153, 0.08); }
+#val-msg.bad { border-color: rgba(251, 113, 133, 0.55); background: rgba(251, 113, 133, 0.1); }
 .val-result { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: 16px; align-items: start; }
 .val-result[hidden] { display: none; }
 .val-result img { width: 100%; height: auto; border-radius: 12px; border: 1px solid var(--panel-edge); background: #000; }
