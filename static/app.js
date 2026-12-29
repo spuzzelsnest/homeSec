@@ -1338,13 +1338,37 @@
     return b;
   }
 
-  function detectorRow(title, description, on, onChange, sens, onSens, disabled, locked) {
+  function detectorRow(title, description, on, onChange, sens, onSens, disabled, locked, notify, onNotify) {
     const li = node('li', `set-row${on ? '' : ' off'}${locked ? ' locked' : ''}`);
     if (locked) { li.setAttribute('aria-disabled', 'true'); li.inert = true; disabled = true; }
     li.append(switchButton(on, title, onChange, disabled));
     const text = node('div');
     text.append(node('span', 'set-name', title), node('span', 'set-desc', description));
     li.append(text);
+    if (sens || notify) {
+      const opts = node('div', 'row-opts');
+      li.append(opts);
+      if (notify) {
+        const who = node('div', 'chips');
+        who.setAttribute('role', 'group');
+        who.setAttribute('aria-label', `${title}: who is told`);
+        who.append(node('span', 'chips-label', 'Tell'));
+        for (const [channel, label] of [['mail', 'Mail'], ['slack', 'Slack']]) {
+          if (channel === 'slack' && !settingsData.channels.slack) continue;
+          const c = node('button', 'chip', label);
+          c.type = 'button';
+          c.setAttribute('aria-pressed', String(Boolean(notify[channel])));
+          c.disabled = Boolean(disabled);
+          c.addEventListener('click', async () => {
+            c.disabled = true;
+            try { await onNotify(channel, !notify[channel]); } catch (err) { message($('set-note'), err.message, 'bad'); }
+            loadSettings();
+          });
+          who.append(c);
+        }
+        opts.append(who);
+      }
+    }
     if (sens) {
       const seg = node('div', 'seg');
       seg.setAttribute('role', 'group');
@@ -1360,7 +1384,7 @@
         });
         seg.append(b);
       }
-      li.append(seg);
+      (li.querySelector('.row-opts') || li).append(seg);
     }
     return li;
   }
@@ -1385,10 +1409,14 @@
       list.append(detectorRow(title, description, alwaysOn ? true : d.on && !needsModel,
         async (on) => { await sendForm('/api/settings', { detector: name, on: on ? 'on' : 'off' }); },
         d.sens, async (level) => { await sendForm('/api/settings', { detector: name, sens: level }); },
-        needsModel || alwaysOn, locked));
+        needsModel || alwaysOn, locked,
+        d.notify, async (channel, value) => { await sendForm('/api/settings', { detector: name, [channel]: value ? 'on' : 'off' }); }));
     }
     message($('set-note'), found ? 'Sensitivity: Low needs more certainty before it reacts, High reacts sooner and gives more false alarms.'
       : `People, birds, dogs and cats need the object model: ${data.check.note}. Every movement is an alert until it is there.`, '');
+
+    renderMask(data, locked);
+    $('val-ha').hidden = !data.channels.ha;
 
     const users = $('set-users');
     users.replaceChildren();
@@ -1482,11 +1510,107 @@
     }
   }
 
+  // ---------- ignore areas: draw rectangles on a camera picture, in percent of the picture
+  let maskRects = [];        // what is drawn now: [[left, top, right, bottom], ...] in percent
+  let maskSaved = '[]';      // what the server has, to know when there is something to save
+  let maskPicture = false;   // a picture has been loaded
+  const maskKey = (rects) => JSON.stringify(rects.map((r) => r.map((v) => Math.round(v * 10) / 10)));
+
+  function drawMask(extra) {
+    const holder = $('mask-rects');
+    holder.replaceChildren();
+    [...maskRects, ...(extra ? [extra] : [])].forEach((r, i) => {
+      const box = node('div', `mask-rect${extra && i === maskRects.length ? ' drawing' : ''}`);
+      box.style.left = `${r[0]}%`; box.style.top = `${r[1]}%`;
+      box.style.width = `${r[2] - r[0]}%`; box.style.height = `${r[3] - r[1]}%`;
+      holder.append(box);
+    });
+    const list = $('mask-list');
+    list.replaceChildren();
+    if (!maskRects.length) list.append(node('li', 'muted', 'Nothing is ignored.'));
+    maskRects.forEach((r, i) => {
+      const li = node('li', '', `Area ${i + 1}: ${Math.round(r[0])}–${Math.round(r[2])}% across, ${Math.round(r[1])}–${Math.round(r[3])}% down`);
+      const x = node('button', 'tool danger', 'Remove');
+      x.type = 'button';
+      x.addEventListener('click', () => { maskRects.splice(i, 1); drawMask(); });
+      li.append(x);
+      list.append(li);
+    });
+    $('mask-save').disabled = maskKey(maskRects) === maskSaved;
+  }
+
+  function renderMask(data, locked) {
+    const panel = $('set-mask-panel');
+    panel.classList.toggle('locked', locked);
+    panel.inert = locked;
+    maskSaved = maskKey(data.mask);
+    if (!panel.dataset.edited || maskKey(maskRects) === maskSaved) maskRects = data.mask.map((r) => r.slice());
+    if (maskKey(maskRects) === maskSaved) panel.dataset.edited = '';  // nothing unsaved left
+    drawMask();
+    if (!maskPicture && !locked) loadMaskPicture();
+  }
+
+  function loadMaskPicture() {
+    // straight from its URL: the page's security policy allows images from this site only (no blob: URLs)
+    maskPicture = true;
+    message($('mask-msg'), 'Taking a picture…', 'info');
+    const pic = $('mask-pic');
+    pic.onload = () => message($('mask-msg'), '', '');
+    pic.onerror = () => {
+      maskPicture = false;
+      message($('mask-msg'), 'The camera did not give a picture. Try New picture.', 'bad');
+    };
+    pic.src = `/snapshot.jpg?t=${Date.now()}`;
+  }
+
+  (function wireMask() {
+    const stage = $('mask-stage');
+    let start = null;
+    const point = (e) => {
+      const b = stage.getBoundingClientRect();
+      return [Math.min(100, Math.max(0, (e.clientX - b.left) / b.width * 100)),
+        Math.min(100, Math.max(0, (e.clientY - b.top) / b.height * 100))];
+    };
+    const rect = (a, b) => [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[0], b[0]), Math.max(a[1], b[1])];
+    stage.addEventListener('pointerdown', (e) => {
+      if (!$('mask-pic').getAttribute('src')) return;
+      start = point(e);
+      stage.setPointerCapture(e.pointerId);
+      e.preventDefault();
+    });
+    stage.addEventListener('pointermove', (e) => { if (start) drawMask(rect(start, point(e))); });
+    stage.addEventListener('pointerup', (e) => {
+      if (!start) return;
+      const r = rect(start, point(e));
+      start = null;
+      if (r[2] - r[0] >= 2 && r[3] - r[1] >= 2) {  // a click or a sliver is not an area
+        if (maskRects.length >= 16) message($('mask-msg'), 'At most 16 areas.', 'bad');
+        else { maskRects.push(r.map((v) => Math.round(v * 10) / 10)); $('set-mask-panel').dataset.edited = '1'; }
+      }
+      drawMask();
+    });
+    stage.addEventListener('pointercancel', () => { start = null; drawMask(); });
+    $('mask-clear').addEventListener('click', () => { maskRects = []; $('set-mask-panel').dataset.edited = '1'; drawMask(); });
+    $('mask-refresh').addEventListener('click', loadMaskPicture);
+    $('mask-save').addEventListener('click', async () => {
+      const button = $('mask-save');
+      button.disabled = true;
+      try {
+        renderSettings(await sendForm('/api/mask', { areas: maskRects.map((r) => r.join(',')).join('; ') }));
+        message($('mask-msg'), maskRects.length ? `Saved: ${maskRects.length} area${maskRects.length === 1 ? '' : 's'} ignored.` : 'Saved: nothing is ignored.', 'good');
+      } catch (err) {
+        message($('mask-msg'), err.message, 'bad');
+        button.disabled = false;
+      }
+    });
+  })();
+
   async function validate(what, button, busy) {
     const label = button.textContent;
     button.disabled = true;
     button.textContent = busy;
-    message($('val-msg'), what === 'mail' ? 'Sending a test mail…' : 'Posting a test Slack message…', 'info');
+    message($('val-msg'), { mail: 'Sending a test mail…', slack: 'Posting a test Slack message…',
+      homeassistant: 'Sending a test event to Home Assistant…' }[what] || 'Testing…', 'info');
     try {
       const r = await sendForm(`/api/validate/${what}`, {});
       message($('val-msg'), `${r.detail} (${r.took} s)`, r.ok ? 'good' : 'bad');
@@ -1525,6 +1649,7 @@
   $('val-detectors').addEventListener('click', (e) => checkNow(e.currentTarget));
   $('val-mail').addEventListener('click', (e) => validate('mail', e.currentTarget, 'Sending…'));
   $('val-slack').addEventListener('click', (e) => validate('slack', e.currentTarget, 'Sending…'));
+  $('val-ha').addEventListener('click', (e) => validate('homeassistant', e.currentTarget, 'Sending…'));
 
   // ---------- the tabs: #live, #files, #stats, #settings
   const VIEWS = ['live', 'files', 'stats', 'settings'];

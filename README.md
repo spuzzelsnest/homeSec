@@ -60,6 +60,7 @@ Connections are encrypted (`starttls` on port 587, or `ssl` on 465) and the serv
 | `homesec mailtest` | Send a test mail |
 | `homesec slacktest` | Post a test message to Slack |
 | `homesec check IMAGE` | Run the person check on a picture and show what it finds |
+| `homesec backup` | Copy the database to `BACKUP_DIR` now (this also happens every night) |
 
 Options: `--env FILE` uses another settings file, `-v` shows debug messages (including ignored movement and light changes, useful for tuning). Exit code 78 means a setting is wrong; the service then stops instead of retrying.
 
@@ -76,9 +77,12 @@ While the service runs, open `http://<name-or-ip-of-the-Pi>:8080/` (for example 
 - **Stats**: free disk space and how long it lasts at this week's pace, pictures, GIFs and videos per kind, a chart of the space used per day over the last 14 days, clean-up buttons (rejected pictures, GIFs older than 2 days, everything before a date; each needs a second click) and the biggest videos (a click opens one in Files).
 
 - **Settings** (admins only; not shown to a *viewer* login):
-  - *Detection*: the master on/off switch, and a switch for each detector: **Normal motion** (movement that nothing was recognised in: an alert "Motion detected"), **People** (an alert with picture, GIF and video), **Birds**, **Dogs** and **Cats** (a recorded visit, no alert; list one in `OBJECTS` and it alerts instead). Every detector has a **Low / Normal / High** sensitivity: *High* reacts sooner and gives more false alarms. The switches take effect at once and are kept in the database, so they win over the env file until you change them again (the env file gives the starting values: `OBJECT_CHECK`, `OBJECTS`, `RECORD_OBJECTS`, `MIN_AREA`, `OBJECT_CONFIDENCE`, `VISIT_CONFIDENCE`). Without the object model (OpenCV or `yolox_tiny.onnx` missing) the object switches are greyed out and every movement is an alert.
+  - *Detection*: the master on/off switch, and a switch for each detector: **Normal motion** (movement that nothing was recognised in: an alert "Motion detected"), **People** (an alert with picture, GIF and video), **Birds**, **Dogs** and **Cats** (a recorded visit, no alert; list one in `OBJECTS` and it alerts instead). Every detector has a **Low / Normal / High** sensitivity: *High* reacts sooner and gives more false alarms, and a **Tell Mail / Slack** choice: who hears about it. By default an alert goes to both; switch one off, or both to keep the alert in the console only (the picture, GIF and video are still saved). Switch *Mail* or *Slack* on for a bird, dog or cat and it becomes an alert too; switch them off again and it is a quiet recorded visit. Home Assistant (below) gets every event whatever you choose here. The switches take effect at once and are kept in the database, so they win over the env file until you change them again (the env file gives the starting values: `OBJECT_CHECK`, `OBJECTS`, `RECORD_OBJECTS`, `MIN_AREA`, `OBJECT_CONFIDENCE`, `VISIT_CONFIDENCE`). Without the object model (OpenCV or `yolox_tiny.onnx` missing) the object switches are greyed out and every movement is an alert.
+  - *Ignore areas*: draw rectangles on a camera picture (drag with the mouse or a finger) where movement does not count: a tree in the wind, a road, a window with a flickering light. **Save** applies them at once (the background starts over), **New picture** takes a fresh one, **Remove** and **Clear all** undo. They are kept in the database and replace `MASK` from the env file (which gives the starting areas). At most 16.
   - *Users*: add a user (admin or viewer), change a password (the user is logged out everywhere) and remove a user (two clicks). You cannot remove yourself or the last admin. Passwords need 8 characters.
-  - *Validation*: what is in place (camera, model, video, mail, Slack, login, disk), **Check now** (takes one picture and runs the object model on it, so the camera and the model really answer, then re-reads every check and says in one line whether all are ok), and test buttons for mail and Slack.
+  - *Validation*: what is in place (camera, model, video, mail, Slack, login, disk), **Check now** (takes one picture and runs the object model on it, so the camera and the model really answer, then re-reads every check and says in one line whether all are ok), and test buttons for mail, Slack and (when set up) Home Assistant.
+
+Everything under *Detection* and *Ignore areas* is locked (blurred) while detection is switched off, and the server refuses changes to it as well, so it cannot be changed by editing the page. Every change and every refused attempt is in the audit log.
 
 **Record button:** at the top of the right-hand column on Live (admins only) the red **Motion detected** button films the camera for the time set with the slider below it: 0 to 3 minutes in steps of 15 seconds (30 s at first; `RECORD_SECONDS` changes the starting value, and the browser remembers your choice). It blinks red while it films. The video is saved in `visits/` with the label *manual* and shows up in the timeline. It works while detection is paused, includes `VIDEO_BEFORE` seconds from before the press, and if an alert or visit is being filmed at that moment that video is simply kept running for at least that long. `RECORD_BUTTON=no` removes it.
 
@@ -87,6 +91,35 @@ The live picture is only sent while the Live tab is open. One button in the head
 The live view has its own feed, apart from detection: the camera hands over a small copy of each frame (`LIVE_WIDTH`, 960 px; up to `LIVE_FPS`, 12 a second), which is turned into a JPEG in its own thread. Frames are skipped rather than queued, so the picture stays current, and detection runs at the same speed whether or not someone watches. The saved pictures and the videos keep the full `RESOLUTION`. On a slow network, lower `LIVE_WIDTH` (640) or `LIVE_QUALITY` (60).
 
 The console is behind a login and served over https (see Security). `WEB_HOST="127.0.0.1"` limits it to the Pi itself (for example through an SSH tunnel), `WEB_PORT=0` switches it off. Requests from other websites and unknown host names are refused (`WEB_ALLOWED_HOSTS` adds names).
+
+## Home Assistant
+
+Set `HA_WEBHOOK_URL` and homeSec posts JSON to it: `event` is `alert` (with `label` person / motion / ..., `confidence`, `area`, `picture` and `picture_url`), `visit` (a bird, dog or cat), `recording` (the record button), `detection` (`paused` / `resumed`), `watchdog` (`started`, `restarted`, `stalled`, `recovered`, `disk_low`, `disk_ok`) or `test`. Every message also has `host` and `time`. In Home Assistant create an automation with the trigger *Webhook* (no external access needed: tick *local only*), for example:
+
+```yaml
+alias: Camera sees a person
+trigger:
+  - platform: webhook
+    webhook_id: your-webhook-id
+    local_only: true
+condition:
+  - condition: template
+    value_template: "{{ trigger.json.event == 'alert' and trigger.json.label == 'person' }}"
+action:
+  - service: light.turn_on
+    target: { entity_id: light.hallway }
+  - service: notify.mobile_app_phone
+    data:
+      message: "{{ trigger.json.label }} on {{ trigger.json.host }} ({{ (trigger.json.confidence * 100) | round }}%)"
+```
+
+It only sends; Home Assistant cannot switch detection from there (that would need a login for it). A failed delivery is retried twice and then logged; it never holds up detection.
+
+## Watchdog and backups
+
+The **watchdog** runs in its own thread and sends a message, to Slack or by mail when Slack is not set up, when homeSec starts (saying so when the last stop was not clean: a crash or power cut), when the detection loop has not moved for `STALL_SECONDS` (a stuck camera; it says again when it moves), and when less than `DISK_LOW_GB` is free (again every six hours, and when it is fine). `WATCHDOG=no` switches it off. It does not restart anything by itself.
+
+Every night after 03:00 the database is copied to `BACKUP_DIR` (default: `backups/` next to the database) as `homesec-YYYY-MM-DD.db`; `BACKUP_KEEP` copies are kept (7). The copies are consistent while homeSec runs and readable by the service user only, because they hold the password hashes. To restore, stop the service and put a copy in place of `homesec.db`. The pictures and videos are not part of it.
 
 ## Security: login, https, database
 
@@ -151,4 +184,4 @@ The camera needs its picture buffers in one contiguous block of memory, the CMA 
 python3 -m unittest discover -s tests -v
 ```
 
-The tests use a fake camera, a fake `picamera2` module and a mocked mail server, so they run on any computer with Python and numpy. They do not replace a test with the real camera.
+The tests use a fake camera, a fake `picamera2` module and a mocked mail server, so they run on any computer with Python, numpy, Pillow and OpenCV (`pip install numpy pillow opencv-python-headless`). They do not replace a test with the real camera. GitHub runs them on every push (`.github/workflows/tests.yml`, Python 3.10 and 3.12).

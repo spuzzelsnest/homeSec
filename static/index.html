@@ -286,6 +286,26 @@
       <p id="users-msg" class="set-msg" role="status"></p>
     </section>
 
+    <section id="set-mask-panel" class="panel set-panel set-wide" aria-labelledby="set-mask-title">
+      <h2 id="set-mask-title">Ignore areas</h2>
+      <p class="muted set-note">Movement inside these areas is not counted: a tree, a road, a window with a flickering light. Drag on the picture to draw an area, then Save.</p>
+      <div class="mask-edit">
+        <div id="mask-stage" class="mask-stage">
+          <img id="mask-pic" alt="The camera picture, to draw ignore areas on" draggable="false">
+          <div id="mask-rects" class="mask-rects"></div>
+        </div>
+        <div class="mask-side">
+          <ul id="mask-list" class="mask-list"></ul>
+          <div class="mask-buttons">
+            <button id="mask-save" class="tool primary" type="button" disabled>Save</button>
+            <button id="mask-clear" class="tool" type="button">Clear all</button>
+            <button id="mask-refresh" class="tool" type="button">New picture</button>
+          </div>
+          <p id="mask-msg" class="set-msg" role="status"></p>
+        </div>
+      </div>
+    </section>
+
     <section class="panel set-panel set-wide" aria-labelledby="set-validation-title">
       <h2 id="set-validation-title">Validation</h2>
       <ul id="set-health" class="health"></ul>
@@ -293,6 +313,7 @@
         <button id="val-detectors" class="tool primary" type="button">Check now</button>
         <button id="val-mail" class="tool" type="button">Send test mail</button>
         <button id="val-slack" class="tool" type="button">Send test Slack message</button>
+        <button id="val-ha" class="tool" type="button" hidden>Send test to Home Assistant</button>
         <p id="val-msg" class="set-msg info" role="status">Press Check now to test the camera and the object model, or send a test mail or Slack message.</p>
       </div>
     </section>

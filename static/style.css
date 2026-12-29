@@ -933,7 +933,25 @@ body.viewer .admin-only { display: none !important; }
 .seg button { border: 0; border-radius: 999px; padding: 4px 10px; background: transparent; color: var(--muted); font: inherit; font-size: 0.75rem; cursor: pointer; }
 .seg button[aria-pressed="true"] { background: var(--accent); color: #04201c; font-weight: 700; }
 .seg button:disabled { cursor: not-allowed; opacity: 0.5; }
-.set-row .seg { grid-column: 2 / -1; justify-self: start; }
+.set-row .row-opts { grid-column: 2 / -1; justify-self: start; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+.chips { display: inline-flex; align-items: center; gap: 6px; }
+.chips-label { color: var(--muted); font-size: 0.75rem; }
+.chip { border: 1px solid var(--panel-edge); border-radius: 999px; padding: 3px 10px; background: #0a1118; color: var(--muted); font: inherit; font-size: 0.75rem; cursor: pointer; }
+.chip[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); background: rgba(45, 212, 191, 0.12); font-weight: 600; }
+.chip:disabled { cursor: not-allowed; opacity: 0.5; }
+/* ignore areas */
+.set-panel.locked { filter: blur(2.5px) grayscale(0.6); opacity: 0.55; pointer-events: none; user-select: none; }
+.mask-edit { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(16rem, 1fr); gap: 16px; align-items: start; }
+.mask-stage { position: relative; background: #000; border: 1px solid var(--panel-edge); border-radius: 12px; overflow: hidden; touch-action: none; cursor: crosshair; min-height: 8rem; }
+.mask-stage img { display: block; width: 100%; height: auto; user-select: none; -webkit-user-drag: none; }
+.mask-rects { position: absolute; inset: 0; pointer-events: none; }
+.mask-rect { position: absolute; background: rgba(240, 72, 90, 0.28); border: 2px solid rgba(240, 72, 90, 0.9); border-radius: 3px; box-sizing: border-box; }
+.mask-rect.drawing { background: rgba(245, 165, 36, 0.22); border-color: rgba(245, 165, 36, 0.95); border-style: dashed; }
+.mask-side { display: grid; gap: 10px; }
+.mask-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; font-size: 0.85rem; }
+.mask-list li { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 6px 10px; border: 1px solid var(--panel-edge); border-radius: 10px; background: #0d151e; }
+.mask-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+.set-msg.info { color: var(--muted); }
 .set-note, .set-msg { margin: 0; font-size: 0.8rem; min-height: 1.1em; }
 .set-msg.bad { color: #fb7185; }
 .set-msg.good { color: var(--ok); }
@@ -971,5 +989,6 @@ body.viewer .admin-only { display: none !important; }
 #val-msg.good { border-color: rgba(52, 211, 153, 0.45); background: rgba(52, 211, 153, 0.08); }
 #val-msg.bad { border-color: rgba(251, 113, 133, 0.55); background: rgba(251, 113, 133, 0.1); }
 @media (max-width: 62rem) {
+  .mask-edit { grid-template-columns: minmax(0, 1fr); }
   .view.settings { grid-template-columns: minmax(0, 1fr); }
   }

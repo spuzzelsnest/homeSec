@@ -1,0 +1,21 @@
+name: tests
+
+# Runs the unit tests on every push and pull request. They use a fake camera and a fake mail server,
+# so no Raspberry Pi is needed. The tests that need the person-check model or python3-av skip themselves.
+on:
+  push:
+  pull_request:
+
+jobs:
+  unittest:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.10", "3.12"]   # Raspberry Pi OS ships 3.11; these two bracket it
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install numpy opencv-python-headless pillow   # pillow: the GIF clips; opencv: the JPEG encoder
+      - run: python -m unittest discover -s tests -v

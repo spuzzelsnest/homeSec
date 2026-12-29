@@ -155,6 +155,23 @@ def read_settings(env_file: Optional[str], environ: Mapping[str, str]) -> dict:
     return settings
 
 
+def parse_areas(text: str, key: str = "MASK") -> tuple:
+    """Rectangles in percent of the picture ("x0,y0,x1,y1; ..."), returned as fractions. Raises ConfigError."""
+    rects = []
+    for part in text.replace("|", ";").split(";"):
+        if not part.strip():
+            continue
+        try:
+            x0, y0, x1, y1 = (float(v) for v in part.split(","))
+        except ValueError:
+            raise ConfigError(f"{key} must look like 0,0,30,50; 70,0,100,20 (left,top,right,bottom in %), "
+                              f"got {part.strip()!r}") from None
+        if not (0 <= x0 < x1 <= 100 and 0 <= y0 < y1 <= 100):
+            raise ConfigError(f"{key}: {part.strip()!r} needs 0 <= left < right <= 100 and 0 <= top < bottom <= 100")
+        rects.append((x0 / 100, y0 / 100, x1 / 100, y1 / 100))
+    return tuple(rects)
+
+
 class _Reader:
     """Typed access to the settings, with clear error messages."""
 
@@ -196,19 +213,7 @@ class _Reader:
 
     def areas(self, key: str) -> tuple:
         """Rectangles in percent of the picture: "x0,y0,x1,y1; x0,y0,x1,y1". Returned as fractions."""
-        rects = []
-        for part in self.text(key).replace("|", ";").split(";"):
-            if not part.strip():
-                continue
-            try:
-                x0, y0, x1, y1 = (float(v) for v in part.split(","))
-            except ValueError:
-                raise ConfigError(f"{key} must look like 0,0,30,50; 70,0,100,20 (left,top,right,bottom in %), "
-                                  f"got {part.strip()!r}") from None
-            if not (0 <= x0 < x1 <= 100 and 0 <= y0 < y1 <= 100):
-                raise ConfigError(f"{key}: {part.strip()!r} needs 0 <= left < right <= 100 and 0 <= top < bottom <= 100")
-            rects.append((x0 / 100, y0 / 100, x1 / 100, y1 / 100))
-        return tuple(rects)
+        return parse_areas(self.text(key), key)
 
     def size(self, key: str, default: str) -> tuple:
         raw = self.text(key, default).lower()
@@ -286,6 +291,13 @@ class Config:
     static_dir: Path
     slack_webhook: str = field(repr=False)
     slack_channel: str
+    ha_webhook: str = field(repr=False)   # Home Assistant webhook URL ("" = off)
+    ha_verify_tls: bool
+    watchdog: bool
+    stall_seconds: float
+    disk_low_gb: float
+    backup_keep: int
+    backup_dir: Path
     log_level: str
 
     @classmethod
@@ -320,6 +332,10 @@ class Config:
             raise ConfigError("SLACK_WEBHOOK_URL must start with https://")
         if slack_channel and not slack_webhook:
             raise ConfigError("SLACK_CHANNEL is set but SLACK_WEBHOOK_URL is not")
+        ha_webhook = r.text("HA_WEBHOOK_URL")
+        if ha_webhook and not ha_webhook.startswith(("http://", "https://")):
+            raise ConfigError("HA_WEBHOOK_URL must start with http:// or https://")
+        db_path = Path(r.text("DB_FILE")) if r.text("DB_FILE") else Path(r.text("IMAGE_DIR", "/var/lib/homesec")) / "homesec.db"
         web_url = r.text("WEB_URL").rstrip("/")
         if web_url and not web_url.startswith(("http://", "https://")):
             raise ConfigError("WEB_URL must start with http:// or https://")
@@ -391,7 +407,7 @@ class Config:
             alert_video=r.flag("ALERT_VIDEO", True),
             manual_record=r.flag("RECORD_BUTTON", True),  # the "Motion detected" record button in the console
             record_seconds=r.number("RECORD_SECONDS", 30, int, 15, 180),  # its default length
-            db_file=Path(r.text("DB_FILE")) if r.text("DB_FILE") else Path(r.text("IMAGE_DIR", "/var/lib/homesec")) / "homesec.db",
+            db_file=db_path,
             login=r.flag("LOGIN", True),
             session_hours=r.number("SESSION_HOURS", 720, int, 1, 8760),  # 30 days with "keep me signed in"
             history_days=r.number("HISTORY_DAYS", 365, int, 0, 36500),  # the log outlives the files; 0 = forever
@@ -412,6 +428,13 @@ class Config:
             static_dir=static_dir,
             slack_webhook=slack_webhook,
             slack_channel=slack_channel,
+            ha_webhook=ha_webhook,
+            ha_verify_tls=r.flag("HA_VERIFY_TLS", True),
+            watchdog=r.flag("WATCHDOG", True),
+            stall_seconds=r.number("STALL_SECONDS", 60.0, float, 10, 3600),
+            disk_low_gb=r.number("DISK_LOW_GB", 2.0, float, 0.1, 100000),
+            backup_keep=r.number("BACKUP_KEEP", 7, int, 0, 365),  # nightly copies of the database; 0 = none
+            backup_dir=Path(r.text("BACKUP_DIR")) if r.text("BACKUP_DIR") else db_path.parent / "backups",
             log_level=r.choice("LOG_LEVEL", "info", ("debug", "info", "warning", "error")),
         )
 
@@ -682,6 +705,71 @@ class SlackNotifier(_RetryWorker):
 
     def _describe(self, text: str) -> str:
         return "the Slack message"
+
+
+# ----------------------------------------------------------------- Home Assistant and notices
+
+
+def post_ha(cfg: Config, payload: dict, timeout: float = 10) -> None:
+    """POST an event to the Home Assistant webhook. The URL holds the webhook id (a secret): never logged."""
+    context = None
+    if cfg.ha_webhook.startswith("https://") and not cfg.ha_verify_tls:
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    request = urllib.request.Request(cfg.ha_webhook, data=json.dumps(payload).encode(),
+                                     headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout, context=context) as response:
+            response.read(200)
+    except urllib.error.HTTPError as exc:
+        raise OSError(f"Home Assistant answered {exc.code}") from None
+
+
+def ha_payload(cfg: Config, kind: str, label: str = "", **extra) -> dict:
+    """What Home Assistant gets: an automation reads trigger.json.event, .label, ..."""
+    host = socket.gethostname()
+    payload = {"event": kind, "label": label, "host": host, "time": f"{datetime.now():%Y-%m-%d %H:%M:%S}"}
+    payload.update(extra)
+    name = payload.get("picture")
+    if name and cfg.web_port:
+        base = cfg.web_url or f"{web_scheme(cfg)}://{host}.local:{cfg.web_port}"
+        payload["picture_url"] = f"{base}/pictures/{name}"
+    return payload
+
+
+class HomeAssistantNotifier(_RetryWorker):
+    """Tells Home Assistant what homeSec sees, from a background thread like mail and Slack."""
+
+    NAME = "homeassistant"
+
+    def __init__(self, cfg: Config, sender: Callable = post_ha):
+        super().__init__(cfg, sender)
+
+    def _deliver_once(self, payload: dict) -> None:
+        self._send(self._cfg, payload)
+        log.info("told Home Assistant: %s %s", payload.get("event"), payload.get("label", ""))
+
+    def _describe(self, payload: dict) -> str:
+        return f"the Home Assistant message ({payload.get('event')})"
+
+
+def plain_text(text: str) -> str:
+    """A Slack message without its markup, for a mail."""
+    text = re.sub(r":[a-z_]+:", "", text)
+    return re.sub(r"[*`_]", "", text).strip()
+
+
+def make_notifier(cfg: Config, slack: Callable = post_slack, mail: Callable = send_message) -> Callable:
+    """A function that sends a short system message (the watchdog's): to Slack when it is set up, else by mail.
+    Raises OSError when it cannot."""
+    def notify(text: str) -> None:
+        if cfg.slack_webhook:
+            slack(cfg, text)
+        else:
+            body = plain_text(text)
+            mail(cfg, build_message(cfg, None, subject=f"homeSec: {body.splitlines()[0][:60]}", body=body))
+    return notify
 
 
 # --------------------------------------------------------------------------- cameras
@@ -1109,6 +1197,13 @@ class MotionDetector:
         self._prev = None
         self._hits = 0
 
+    def set_mask(self, mask: tuple) -> None:
+        """Change the ignored areas while running; the background starts over."""
+        mask = tuple(tuple(m) for m in mask)
+        if mask != self.mask:
+            self.mask = mask
+            self.reset()
+
     def _prepare(self, gray: np.ndarray) -> np.ndarray:
         g = gray.astype(np.float32)
         h, w = g.shape
@@ -1489,6 +1584,8 @@ class Settings:
     """
 
     KEY = "detectors"
+    MASK_KEY = "mask"
+    MAX_AREAS = 16
 
     def __init__(self, cfg: Config, store: Optional[Store] = None):
         self.cfg = cfg
@@ -1500,6 +1597,16 @@ class Settings:
             **{name: {"on": name in cfg.objects or name in cfg.record_objects, "sens": "normal"}
                for name in DETECTORS[1:]},
         }
+        for name, d in self._d.items():  # who is told: mail and Slack, for what was always an alert
+            alerting = name in ("motion", "person") or name in cfg.objects
+            d["notify"] = {"mail": alerting, "slack": alerting}
+        self._mask = tuple(cfg.mask)  # MASK from the env file, until the console saves its own
+        stored_mask = store.load_setting(self.MASK_KEY) if store is not None else None
+        if isinstance(stored_mask, list):
+            try:
+                self._mask = tuple(self._clean_mask(stored_mask))
+            except ValueError:
+                log.warning("the saved ignore areas are not valid; using MASK from the settings file")
         saved = store.load_setting(self.KEY) if store is not None else None
         if isinstance(saved, dict):
             for name, values in saved.items():
@@ -1508,12 +1615,16 @@ class Settings:
                         self._d[name]["on"] = values["on"]
                     if values.get("sens") in SENSITIVITY:
                         self._d[name]["sens"] = values["sens"]
+                    if isinstance(values.get("notify"), dict):
+                        for channel in ("mail", "slack"):
+                            if isinstance(values["notify"].get(channel), bool):
+                                self._d[name]["notify"][channel] = values["notify"][channel]
 
     def action(self, name: str) -> str:
         """What a detector does when it sees something: alert, or record a visit."""
-        if name == "motion":
+        if name in ("motion", "person") or name in self.cfg.objects:
             return "alert"
-        return "alert" if name == "person" or name in self.cfg.objects else "record"
+        return "alert" if any(self._d[name]["notify"].values()) else "record"
 
     def enabled(self, name: str) -> bool:
         return self._d[name]["on"]
@@ -1521,7 +1632,40 @@ class Settings:
     def sensitivity(self, name: str) -> str:
         return self._d[name]["sens"]
 
-    def set(self, name: str, on: Optional[bool] = None, sens: Optional[str] = None, by: str = "") -> None:
+    @classmethod
+    def _clean_mask(cls, rects) -> list:
+        out = []
+        for r in rects:
+            try:
+                x0, y0, x1, y1 = (float(v) for v in r)
+            except (TypeError, ValueError):
+                raise ValueError("an ignore area needs four numbers") from None
+            if not (0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1):
+                raise ValueError("an ignore area must lie inside the picture")
+            out.append((round(x0, 4), round(y0, 4), round(x1, 4), round(y1, 4)))
+        if len(out) > cls.MAX_AREAS:
+            raise ValueError(f"at most {cls.MAX_AREAS} ignore areas")
+        return out
+
+    def mask(self) -> tuple:
+        """Parts of the picture where movement is ignored: (left, top, right, bottom) as fractions."""
+        return self._mask
+
+    def set_mask(self, rects, by: str = "") -> None:
+        clean = self._clean_mask(rects)
+        with self._lock:
+            self._mask = tuple(clean)
+            self.version += 1
+        if self.store is not None:
+            self.store.save_setting(self.MASK_KEY, [list(r) for r in clean], by)
+
+    def notify(self, name: str) -> tuple:
+        """(mail, slack): whether an alert of this detector is mailed and posted to Slack."""
+        n = self._d.get(name, {}).get("notify")
+        return (n["mail"], n["slack"]) if n else (True, True)
+
+    def set(self, name: str, on: Optional[bool] = None, sens: Optional[str] = None, by: str = "",
+            notify: Optional[dict] = None) -> None:
         if name not in self._d:
             raise ValueError(f"unknown detector {name}")
         if sens is not None and sens not in SENSITIVITY:
@@ -1531,6 +1675,9 @@ class Settings:
                 self._d[name]["on"] = bool(on)
             if sens is not None:
                 self._d[name]["sens"] = sens
+            for channel, value in (notify or {}).items():
+                if channel in ("mail", "slack") and value is not None:
+                    self._d[name]["notify"][channel] = bool(value)
             self.version += 1
             snapshot = {n: dict(v) for n, v in self._d.items()}
         if self.store is not None:
@@ -1555,7 +1702,8 @@ class Settings:
         return round(min(100.0, max(0.1, self.cfg.min_area * SENS_FACTOR[self.sensitivity("motion")])), 3)
 
     def public(self) -> dict:
-        return {n: {"on": self.enabled(n), "sens": self.sensitivity(n), "action": self.action(n)} for n in DETECTORS}
+        return {n: {"on": self.enabled(n), "sens": self.sensitivity(n), "action": self.action(n),
+                    "notify": dict(self._d[n]["notify"])} for n in DETECTORS}
 
 
 @dataclass
@@ -1578,8 +1726,10 @@ class Watcher:
     def __init__(self, cfg: Config, camera, mailer: Mailer,
                  clock: Callable = time.monotonic, now: Callable = datetime.now,
                  control: Optional["Control"] = None, slack: Optional["SlackNotifier"] = None,
-                 check: Optional[ObjectCheck] = None, settings: Optional[Settings] = None):
+                 check: Optional[ObjectCheck] = None, settings: Optional[Settings] = None,
+                 ha: Optional["HomeAssistantNotifier"] = None):
         self.cfg = cfg
+        self.ha = ha
         self.settings = settings if settings is not None else Settings(cfg)
         self.camera = camera
         self.mailer = mailer
@@ -1618,6 +1768,7 @@ class Watcher:
         # without an object check every movement is an alert, whatever the switch says
         self._motion_on = s.enabled("motion") or self.check is None
         self._min_area = s.min_area()
+        self.detector.set_mask(s.mask())
         # birds are small: with visits on, smaller movements are looked at too (the check decides)
         self.detector.min_area = min(self._min_area, self.cfg.record_min_area) if self._record_on else self._min_area
         log.info("detectors: motion %s (%.1f%%), %s", "on" if self._motion_on else "off", self._min_area,
@@ -1643,12 +1794,14 @@ class Watcher:
         if self.control is not None and self.control.paused:
             if not self._was_paused:
                 log.info("detection paused")
+                self._tell("detection", "paused")
                 self._was_paused = True
                 self.flush(keep_manual=True)
             self.last_score = 0.0
             return None  # frames are not even read
         if self._was_paused:
             log.info("detection resumed")
+            self._tell("detection", "resumed")
             self._was_paused = False
             self.detector.reset()  # the background is stale
         grab = self.recorder is not None and self.recorder.due(t)
@@ -1741,14 +1894,36 @@ class Watcher:
         filming = self.alert_videos and self._film_alert(t, event)
         if filming:  # the mail links to it; the video itself is watched in the console
             event = replace(event, video=event.path.with_suffix(".mp4"))
+        to_mail, to_slack = self.settings.notify(event.label or "motion")  # the detector's own choice
+        self._tell("alert", event.label or "motion", confidence=round(event.confidence, 2),
+                   area=round(event.area, 1), picture=event.path.name)
         if self.recorder is not None:  # the mail goes out when the GIF is complete, CLIP_AFTER seconds on
-            self.recorder.start(t, lambda frames, e=event: self.mailer.submit(
-                replace(e, clip=frames, clip_t=t, clip_fps=cfg.clip_fps)))
-        else:
+            def clip_ready(frames, e=event, send=to_mail):
+                ready = replace(e, clip=frames, clip_t=t, clip_fps=cfg.clip_fps)
+                if send:
+                    self.mailer.submit(ready)
+                else:  # no mail, but the clip is still kept for the console (and the Slack link)
+                    threading.Thread(target=self._keep_clip, args=(ready,), name="clip", daemon=True).start()
+            self.recorder.start(t, clip_ready)
+        elif to_mail:
             self.mailer.submit(event)
-        if self.slack is not None:  # Slack straight away
+        if self.slack is not None and to_slack:  # Slack straight away
             self.slack.submit(slack_text(cfg, event, video=filming))
+        if not (to_mail or to_slack):
+            log.info("no mail or Slack for %s (switched off for this detector)", event.label or "motion")
         prune(cfg.image_dir, cfg.keep_days)
+
+    @staticmethod
+    def _keep_clip(event: Event) -> None:
+        try:
+            write_clip(event.path.with_suffix(".gif"), event)
+        except Exception as exc:
+            log.warning("could not make the clip %s: %s", event.path.name, exc)
+
+    def _tell(self, kind: str, label: str = "", **extra) -> None:
+        """Tell Home Assistant (when it is set up); never raises."""
+        if self.ha is not None:
+            self.ha.submit(ha_payload(self.cfg, kind, label, **extra))
 
     def _film_alert(self, t: float, event: Event) -> bool:
         cfg = self.cfg
@@ -1820,6 +1995,7 @@ class Watcher:
         except Exception as exc:
             log.debug("no thumbnail for %s: %s", base.name, exc)
         self.rec = Recording("manual", base, "manual", 1.0, t, until, hold=until)
+        self._tell("recording", "manual", seconds=round(seconds))
         self.manual_until = until
         log.info("recording %s.mp4 for %d s (record button)", base.name, seconds)
 
@@ -1842,6 +2018,7 @@ class Watcher:
             path.unlink(missing_ok=True)
             return
         self.rec = Recording("visit", base, found.label, found.confidence, t, t + cfg.video_after)
+        self._tell("visit", found.label, confidence=round(found.confidence, 2))
         log.info("%s visiting (%.0f%% sure): recording %s.mp4", found.label, found.confidence * 100, base.name)
         prune_visits(visit_dir, cfg.visit_keep_days)
 
@@ -2262,6 +2439,29 @@ class Store:
         with self.tx() as db:
             db.execute("DELETE FROM sessions WHERE token = ?", (token_hash(token),))
 
+    # ---- backup
+    def backup(self, folder: Path, keep: int, today: Optional[datetime] = None) -> Optional[Path]:
+        """Copy the database to folder/homesec-YYYY-MM-DD.db (a consistent copy, also while it is in use,
+        readable by the service user only) and keep the newest `keep` copies. Returns the copy."""
+        if keep < 1:
+            return None
+        today = today or datetime.now()
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / f"homesec-{today:%Y-%m-%d}.db"
+        tmp = target.with_suffix(".db.tmp")
+        tmp.unlink(missing_ok=True)
+        copy = sqlite3.connect(str(tmp))
+        try:
+            with self._lock:
+                self._db.backup(copy)
+        finally:
+            copy.close()
+        os.chmod(tmp, 0o600)
+        tmp.replace(target)
+        for old in sorted(folder.glob("homesec-????-??-??.db"))[:-keep]:
+            old.unlink(missing_ok=True)
+        return target
+
     # ---- settings
     def load_setting(self, key: str):
         rows = self.rows("SELECT value FROM settings WHERE key = ?", (key,))
@@ -2489,6 +2689,7 @@ class App:
         self.manual: dict = {"state": "idle", "remaining": 0.0}
         self.model_note = "object check is off"       # for the validation panel
         self.frame_checker: Optional[Callable] = None  # runs the detectors on the camera picture now
+        self.snapshot: Optional[Callable] = None       # a camera picture as JPEG bytes, for the ignore-area editor
         self._jobs: deque = deque()                   # work for the detection thread, which owns the camera
         self._job_lock = threading.Lock()
         self._busy = threading.Lock()
@@ -2507,6 +2708,8 @@ class App:
         self.hub = FrameHub()
         self.started = time.time()
         self.score = 0.0  # latest motion score, written by the detection loop
+        self.beat = time.monotonic()  # the detection loop sets this every round; the watchdog reads it
+        self._backup_look = float("-inf")
         self._names: list = []
         self._names_at = float("-inf")
         self._names_ttl = names_ttl
@@ -2587,9 +2790,33 @@ class App:
              "detail": f"{cfg.smtp_host} to {', '.join(cfg.mail_to)}"},
             {"name": "Slack", "ok": bool(cfg.slack_webhook),
              "detail": (cfg.slack_channel or "webhook set") if cfg.slack_webhook else "not set up (SLACK_WEBHOOK_URL)"},
+            *([{"name": "Home Assistant", "ok": True, "detail": "events go to the webhook"}] if cfg.ha_webhook else []),
+            {"name": "Watchdog", "ok": cfg.watchdog,
+             "detail": (f"stall {cfg.stall_seconds:g} s, disk {cfg.disk_low_gb:g} GB, backups {cfg.backup_keep}"
+                        if cfg.watchdog else "off (WATCHDOG=no)")},
             {"name": "Login", "ok": cfg.login, "detail": f"{len(self.store.users())} users" if cfg.login else "LOGIN=no: everyone is an admin"},
-            {"name": "Disk", "ok": free is None or free > 1.0, "detail": f"{free:.1f} GB free" if free is not None else "unknown"},
+            {"name": "Disk", "ok": free is None or free > cfg.disk_low_gb, "detail": f"{free:.1f} GB free" if free is not None else "unknown"},
         ]
+
+    def nightly_backup(self, now: Optional[datetime] = None) -> Optional[Path]:
+        """After 03:00, once a day: copy the database (BACKUP_KEEP copies are kept). Cheap to call every round."""
+        cfg = self.cfg
+        if cfg.backup_keep < 1:
+            return None
+        mono = time.monotonic()
+        if mono - self._backup_look < 60:
+            return None
+        self._backup_look = mono
+        now = now or datetime.now()
+        if now.hour < 3 or (cfg.backup_dir / f"homesec-{now:%Y-%m-%d}.db").exists():
+            return None
+        try:
+            target = self.store.backup(cfg.backup_dir, cfg.backup_keep, now)
+        except (OSError, sqlite3.Error) as exc:
+            log.warning("database backup failed: %s", exc)
+            return None
+        log.info("database copied to %s (keeping %d)", target, cfg.backup_keep)
+        return target
 
     def settings_page(self, me: str) -> dict:
         s = self.settings
@@ -2599,6 +2826,8 @@ class App:
             "detectors": s.public(),
             "sensitivity": list(SENSITIVITY),
             "check": {"available": self.frame_checker is not None, "note": self.model_note},
+            "mask": [[round(v * 100, 2) for v in r] for r in self.settings.mask()],
+            "channels": {"mail": True, "slack": bool(self.cfg.slack_webhook), "ha": bool(self.cfg.ha_webhook)},
             "users": [{"name": u["name"], "role": u["role"], "created": u["created_at"], "last_login": u["last_login"]}
                       for u in self.store.users()],
             "health": self.health(),
@@ -2653,6 +2882,11 @@ class App:
                     raise ValueError("SLACK_WEBHOOK_URL is not set")
                 post_slack(self.cfg, f":white_check_mark: homeSec test message from `{socket.gethostname()}`")
                 detail = "test message posted to Slack"
+            elif what == "homeassistant":
+                if not self.cfg.ha_webhook:
+                    raise ValueError("HA_WEBHOOK_URL is not set")
+                post_ha(self.cfg, ha_payload(self.cfg, "test", "homeSec test event"))
+                detail = "test event sent to Home Assistant"
             elif what == "detectors":
                 if self.frame_checker is None:
                     raise ValueError(f"the object check is not available: {self.model_note}")
@@ -3229,9 +3463,17 @@ def make_handler(app: App):
                 return self._json(app.stats())
             if path == "/api/system":
                 return self._json(app.system.snapshot())
-            if path in ("/api/settings", "/check.jpg"):  # the settings page: admins only
+            if path in ("/api/settings", "/check.jpg", "/snapshot.jpg"):  # the settings page: admins only
                 if self.user["role"] != "admin":
                     return self._send(403, b"this login can only watch")
+                if path == "/snapshot.jpg":
+                    if app.snapshot is None:
+                        return self._send(503, b"no camera picture available")
+                    try:
+                        return self._send(200, app.run_job(app.snapshot), "image/jpeg")
+                    except (TimeoutError, CameraError, OSError) as exc:
+                        log.warning("snapshot for the ignore-area editor failed: %s", exc)
+                        return self._send(503, b"the camera did not give a picture")
                 if path == "/check.jpg":
                     return self._file(cfg.image_dir / ".check.jpg", "homesec_check.jpg", False)
                 return self._json(app.settings_page(self.user["name"]))
@@ -3373,11 +3615,11 @@ def make_handler(app: App):
             if path == "/api/login":
                 return self._login(length)
             known = ("/api/detection", "/api/events/delete", "/api/visits/delete", "/api/files/delete",
-                     "/api/cleanup", "/api/logout", "/api/record", "/api/settings")
+                     "/api/cleanup", "/api/logout", "/api/record", "/api/settings", "/api/mask")
             settings_route = path.startswith(("/api/users/", "/api/validate/"))
             if path not in known and not settings_route:
                 return self._send(404, b"not found")
-            if not 0 <= length <= (600 if settings_route or path in ("/api/record", "/api/settings") else 100):
+            if not 0 <= length <= (600 if settings_route or path in ("/api/record", "/api/settings", "/api/mask") else 100):
                 return self._send(400, b"bad request")
             body = self.rfile.read(length)
             # passwords are text: UTF-8, not ASCII
@@ -3396,6 +3638,8 @@ def make_handler(app: App):
                 return self._record(form)
             if path == "/api/settings":
                 return self._setting(form)
+            if path == "/api/mask":
+                return self._mask(form)
             if path.startswith("/api/users/"):
                 return self._users(path[len("/api/users/"):], form)
             if path.startswith("/api/validate/"):
@@ -3490,19 +3734,35 @@ def make_handler(app: App):
             name = form.get("detector", [""])[0]
             on = {"on": True, "off": False}.get(form.get("on", [""])[0])
             sens = form.get("sens", [""])[0] or None
-            if name not in DETECTORS or (on is None and sens is None):
+            notify = {c: {"on": True, "off": False}.get(form.get(c, [""])[0]) for c in ("mail", "slack")}
+            if name not in DETECTORS or (on is None and sens is None and all(v is None for v in notify.values())):
                 return self._send(400, b"bad request")
             if app.control.paused:  # locked on the server too: the page only mirrors this
                 log.warning("setting change refused, detection is off (%s, %s)", self.user["name"], self._ip())
                 self._audit("setting_refused", f"{name}: detection is off")
                 return self._json({"error": "Detection is off. Switch it on before changing the detectors."}, 409)
             try:
-                app.settings.set(name, on, sens, self.user["name"])
+                app.settings.set(name, on, sens, self.user["name"], notify=notify)
             except ValueError as exc:
                 return self._json({"error": str(exc)}, 400)
-            detail = f"{name} " + " ".join(x for x in (("on" if on else "off") if on is not None else "", f"sensitivity {sens}" if sens else "") if x)
+            told = [f"{c} {'on' if v else 'off'}" for c, v in notify.items() if v is not None]
+            detail = f"{name} " + " ".join(x for x in (("on" if on else "off") if on is not None else "",
+                                                       f"sensitivity {sens}" if sens else "", *told) if x)
             log.info("setting changed from the web page: %s (%s, %s)", detail, self.user["name"], self._ip())
             self._audit("setting", detail)
+            self._json(app.settings_page(self.user["name"]))
+
+        def _mask(self, form: dict) -> None:
+            if app.control.paused:  # locked with the other detection settings
+                self._audit("setting_refused", "ignore areas: detection is off")
+                return self._json({"error": "Detection is off. Switch it on before changing the ignore areas."}, 409)
+            try:
+                rects = parse_areas(form.get("areas", [""])[0], "areas")
+                app.settings.set_mask(rects, self.user["name"])
+            except (ConfigError, ValueError) as exc:
+                return self._json({"error": str(exc)}, 400)
+            log.info("ignore areas changed from the web page: %d (%s, %s)", len(rects), self.user["name"], self._ip())
+            self._audit("setting", f"ignore areas: {len(rects)}")
             self._json(app.settings_page(self.user["name"]))
 
         def _users(self, action: str, form: dict) -> None:
@@ -3681,6 +3941,97 @@ def make_frame_checker(cfg: Config, camera, check: ObjectCheck, app: App, watche
     return run
 
 
+class Watchdog:
+    """Watches the service from its own thread and says so when something is wrong, once, and again when it
+    is fine: the detection loop stopped moving (a stuck camera), or the disk is nearly full. It also says
+    when homeSec starts, and whether the last stop was clean (a crash or a power cut is not).
+
+    notify(text) sends the message (Slack, or mail); event(kind, label, **extra) tells Home Assistant.
+    Both are optional and a failure to deliver is only logged."""
+
+    DISK_REPEAT = 6 * 3600  # while the disk stays low, remind every six hours
+
+    def __init__(self, cfg: Config, notify: Callable, beat: Callable, free_gb: Callable,
+                 event: Optional[Callable] = None, clock: Callable = time.monotonic):
+        self.cfg = cfg
+        self._notify, self._beat, self._free = notify, beat, free_gb
+        self._event = event
+        self._clock = clock
+        self.stalled = False
+        self.low = False
+        self._low_told = float("-inf")
+        self._host = socket.gethostname()
+
+    def say(self, text: str, kind: str, **extra) -> None:
+        try:
+            self._notify(text)
+        except Exception as exc:  # the watchdog itself must never fall over
+            log.warning("watchdog could not send its message (%s): %s", kind, exc)
+        if self._event is not None:
+            try:
+                self._event("watchdog", kind, **extra)
+            except Exception as exc:
+                log.warning("watchdog could not tell Home Assistant (%s): %s", kind, exc)
+
+    def started(self, clean: bool) -> None:
+        if clean:
+            self.say(f":information_source: *homeSec* started on `{self._host}`.", "started")
+        else:
+            self.say(f":warning: *homeSec* started again on `{self._host}`: it was not stopped cleanly "
+                     f"(a crash, a power cut or a reboot).", "restarted")
+
+    def check(self) -> list:
+        """One look. Returns the kinds of messages sent (for the tests)."""
+        sent = []
+        now = self._clock()
+        age = now - self._beat()
+        if age > self.cfg.stall_seconds and not self.stalled:
+            self.stalled = True
+            log.error("watchdog: the detection loop has not moved for %.0f s", age)
+            self.say(f":warning: *homeSec* on `{self._host}`: the camera loop has not moved for {age:.0f} s. "
+                     f"The camera may be stuck. Restart with `sudo systemctl restart homesec`.", "stalled",
+                     seconds=round(age))
+            sent.append("stalled")
+        elif age <= self.cfg.stall_seconds and self.stalled:
+            self.stalled = False
+            log.info("watchdog: the detection loop moves again")
+            self.say(f":white_check_mark: *homeSec* on `{self._host}`: the camera loop moves again.", "recovered")
+            sent.append("recovered")
+        free = self._free()
+        if free is not None and free < self.cfg.disk_low_gb:
+            if not self.low or now - self._low_told >= self.DISK_REPEAT:
+                self.low, self._low_told = True, now
+                log.warning("watchdog: only %.1f GB free", free)
+                self.say(f":floppy_disk: *homeSec* on `{self._host}`: only {free:.1f} GB free on the disk with the "
+                         f"pictures (alert below {self.cfg.disk_low_gb:g} GB). Old pictures go after {self.cfg.keep_days} "
+                         f"days and videos after {self.cfg.visit_keep_days}; free some space or lower those.",
+                         "disk_low", free_gb=round(free, 1))
+                sent.append("disk_low")
+        elif free is not None and self.low:
+            self.low = False
+            self.say(f":white_check_mark: *homeSec* on `{self._host}`: disk space is back to {free:.1f} GB free.",
+                     "disk_ok", free_gb=round(free, 1))
+            sent.append("disk_ok")
+        return sent
+
+    def run(self, stop: threading.Event, every: float = 10.0) -> None:
+        while not stop.wait(every):
+            try:
+                self.check()
+            except Exception as exc:
+                log.warning("watchdog: %s", exc)
+
+
+def cmd_backup(cfg: Config) -> int:
+    store = Store(cfg.db_file)
+    try:
+        target = store.backup(cfg.backup_dir, max(cfg.backup_keep, 1))
+    finally:
+        store.close()
+    print(f"database copied to {target}")
+    return 0
+
+
 def cmd_run(cfg: Config) -> int:
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -3693,6 +4044,15 @@ def cmd_run(cfg: Config) -> int:
     slack = SlackNotifier(cfg) if cfg.slack_webhook else None
     if slack:
         slack.start()
+    ha = HomeAssistantNotifier(cfg) if cfg.ha_webhook else None
+    if ha:
+        ha.start()
+    marker = cfg.image_dir / ".running"  # there while homeSec runs: still there at the next start = not stopped cleanly
+    clean_start = not marker.exists()
+    try:
+        marker.write_text(str(os.getpid()))
+    except OSError as exc:
+        log.warning("cannot write %s: %s", marker, exc)
     control = Control(cfg.image_dir / ".paused")
     if control.paused:
         log.info("starting with detection paused (use the web page to resume)")
@@ -3705,9 +4065,10 @@ def cmd_run(cfg: Config) -> int:
     try:
         camera.start()
         server = start_web(app)
-        watcher = Watcher(cfg, camera, mailer, control=control, slack=slack, check=check, settings=app.settings)
+        watcher = Watcher(cfg, camera, mailer, control=control, slack=slack, check=check, settings=app.settings, ha=ha)
         app.can_record = cfg.manual_record and watcher.video is not None
         app.record_request = watcher.request_record
+        app.snapshot = camera.jpeg
         if check is not None:
             app.frame_checker = make_frame_checker(cfg, camera, check, app, watcher)
             app.model_note = f"{cfg.object_model.name} loaded"
@@ -3725,6 +4086,20 @@ def cmd_run(cfg: Config) -> int:
             log.info("record button on: 15 to 180 s videos from the console")
         log.info("watching for movement (%.1f fps, min. area %.1f%%, cooldown %ds), mailing to %s%s",
                  cfg.fps, cfg.min_area, cfg.cooldown, ", ".join(cfg.mail_to), " and posting to Slack" if slack else "")
+        if ha:
+            log.info("telling Home Assistant about alerts, visits and recordings")
+        if cfg.watchdog:
+            def free_gb():
+                try:
+                    return shutil.disk_usage(cfg.image_dir).free / 1e9
+                except OSError:
+                    return None
+            dog = Watchdog(cfg, make_notifier(cfg), lambda: app.beat, free_gb,
+                           event=(lambda kind, label, **extra: ha.submit(ha_payload(cfg, kind, label, **extra))) if ha else None)
+            threading.Thread(target=dog.run, args=(stop,), name="watchdog", daemon=True).start()
+            threading.Thread(target=dog.started, args=(clean_start,), name="started", daemon=True).start()
+            log.info("watchdog on: a message when the camera loop stalls (%.0f s) or less than %g GB is free",
+                     cfg.stall_seconds, cfg.disk_low_gb)
         interval = 1.0 / cfg.fps
         view_failed = False
         live = camera.attach_live(app.hub) if hasattr(camera, "attach_live") else None
@@ -3736,6 +4111,8 @@ def cmd_run(cfg: Config) -> int:
         while not stop.is_set():
             began = time.monotonic()
             watcher.step()
+            app.beat = time.monotonic()
+            app.nightly_backup()
             app.score = watcher.last_score
             app.visiting = watcher.visit.label if watcher.visit else ""
             app.objects = check.objects if check else ()
@@ -3771,7 +4148,10 @@ def cmd_run(cfg: Config) -> int:
         mailer.close()
         if slack:
             slack.close()
+        if ha:
+            ha.close()
         app.store.close()
+        marker.unlink(missing_ok=True)  # a clean stop
     return 0
 
 
@@ -3884,10 +4264,11 @@ def main(argv: Optional[list] = None) -> int:
     parser = argparse.ArgumentParser(prog="homesec", description="Mail a picture when the camera sees movement.")
     parser.add_argument("command", nargs="?", default="run",
                         choices=("run", "snapshot", "mailtest", "slacktest", "check", "adduser", "passwd", "deluser",
-                                 "users"),
+                                 "users", "backup"),
                         help="run (default): watch, mail and post to Slack; snapshot: mail one picture now; "
                              "mailtest / slacktest: send a test mail / Slack message; "
-                             "check IMAGE: run the person check on a picture")
+                             "check IMAGE: run the person check on a picture; "
+                             "backup: copy the database to BACKUP_DIR now")
     parser.add_argument("image", nargs="?", help="picture for the check command; user name for adduser/passwd/deluser")
     parser.add_argument("--role", choices=("admin", "viewer"), default="admin",
                         help="for adduser: admin (everything) or viewer (watch only)")
@@ -3907,7 +4288,7 @@ def main(argv: Optional[list] = None) -> int:
         if args.command in ("adduser", "passwd", "deluser", "users"):
             return cmd_users(cfg, args.command, args.image, args.role)
         return {"run": cmd_run, "snapshot": cmd_snapshot, "mailtest": cmd_mailtest,
-                "slacktest": cmd_slacktest}[args.command](cfg)
+                "slacktest": cmd_slacktest, "backup": cmd_backup}[args.command](cfg)
     except ConfigError as exc:
         log.error("settings: %s", exc)
         return EX_CONFIG

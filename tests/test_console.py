@@ -411,7 +411,8 @@ class WebTests(unittest.TestCase):
         self.assertTrue(page["detectors"]["cat"]["on"])
         self.json("POST", "/api/settings", {"detector": "cat", "sens": "high"})
         self.assertTrue(self.app.settings.enabled("cat"))
-        self.assertEqual(self.store.load_setting("detectors")["cat"], {"on": True, "sens": "high"})
+        self.assertEqual(self.store.load_setting("detectors")["cat"],
+                         {"on": True, "sens": "high", "notify": {"mail": False, "slack": False}})
         actions = [r["detail"] for r in self.store.rows("SELECT detail FROM audit WHERE action = 'setting'")]
         self.assertEqual(len(actions), 2)
 
