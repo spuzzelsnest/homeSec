@@ -77,6 +77,21 @@ class NotifyRoutingTests(Dir):
             time.sleep(0.05)
         self.assertEqual(len(list(self.dir.glob("*.gif"))), 1)
 
+    def test_the_master_mail_switch_stops_every_alert_mail(self):
+        mailer, slack = self.run_walk(lambda s: s.set_mail(False))
+        self.assertEqual((len(mailer.items), len(slack.items)), (0, 1))     # Slack goes on
+        self.assertEqual(len(list(self.dir.glob("*.jpg"))), 1)              # and the alert is kept
+
+    def test_the_master_mail_switch_is_kept(self):
+        cfg = make_cfg(self.dir)
+        store = h.Store(self.dir / "t.db")
+        self.assertTrue(h.Settings(cfg, store).mail_on)
+        h.Settings(cfg, store).set_mail(False, "jan")
+        self.assertFalse(h.Settings(cfg, store).mail_on)
+        h.Settings(cfg, store).set_mail(True)
+        self.assertTrue(h.Settings(cfg, store).mail_on)
+        store.close()
+
     def test_a_visitor_with_someone_to_tell_becomes_an_alert(self):
         s = h.Settings(make_cfg(self.dir, RECORD_OBJECTS="bird,dog"))
         self.assertEqual((s.action("dog"), s.notify("dog")), ("record", (False, False)))
@@ -461,6 +476,26 @@ class NotifyWebTests(WebCase):
 
     def test_the_page_says_which_channels_exist(self):
         self.assertEqual(self.json("GET", "/api/settings")["channels"], {"mail": True, "slack": False, "ha": False})
+
+
+class MailSwitchWebTests(WebCase):
+    def test_switch_audit_and_status(self):
+        self.assertTrue(self.json("GET", "/api/settings")["mail"])
+        page = self.json("POST", "/api/mail", {"state": "off"})
+        self.assertFalse(page["mail"])
+        self.assertFalse(self.app.settings.mail_on)
+        self.assertIs(self.store.load_setting("mail"), False)
+        self.assertFalse(self.json("GET", "/api/status")["mail"])           # the Live tab says "Mail off"
+        self.assertEqual(self.store.rows("SELECT detail FROM audit WHERE action = 'setting'")[0]["detail"], "mail off")
+        self.assertTrue(self.json("POST", "/api/mail", {"state": "on"})["mail"])
+
+    def test_bad_values_viewers_and_while_detection_is_off(self):
+        for bad in ("", "maybe"):
+            self.assertEqual(self.call("POST", "/api/mail", {"state": bad}, self.boss)[0].status, 400)
+        self.assertEqual(self.call("POST", "/api/mail", {"state": "off"}, self.guest)[0].status, 403)
+        self.assertTrue(self.app.settings.mail_on)
+        self.app.control.set_paused(True)                                    # about sending, not detecting
+        self.assertFalse(self.json("POST", "/api/mail", {"state": "off"})["mail"])
 
 
 class HomeAssistantWebTests(WebCase):

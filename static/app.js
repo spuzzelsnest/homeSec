@@ -678,7 +678,7 @@
 
     const targets = [];
     if (s.slack.enabled) targets.push(s.slack.channel ? `Slack ${s.slack.channel}` : 'Slack');
-    targets.push('Mail');
+    targets.push(s.mail === false ? 'Mail off' : 'Mail');
     const only = s.check && s.check.enabled ? ` · only for ${s.check.objects.join(', ')}` : '';
     el.alerts.textContent = `Alerts → ${targets.join(' · ')}${only}`;
 
@@ -1397,6 +1397,9 @@
     const locked = data.detection !== 'on';  // detection off: the detectors below can't be changed (the server refuses too)
     list.append(detectorRow('Detection', 'The master switch: off, and nothing is watched or alerted.', data.detection === 'on',
       async (on) => { await sendForm('/api/detection', { state: on ? 'on' : 'off' }); }, null, null, false));
+    // the mail switch is about sending, not detecting: it stays usable while detection is off
+    list.append(detectorRow('Send emails', 'Alert mails for every detector. Off: nothing is mailed; Slack and the console go on. Test mails still work.',
+      data.mail, async (on) => { await sendForm('/api/mail', { state: on ? 'on' : 'off' }); }, null, null, false));
     for (const name of Object.keys(DETECTOR_NAMES)) {
       const d = data.detectors[name];
       if (!d) continue;

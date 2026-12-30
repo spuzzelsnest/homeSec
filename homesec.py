@@ -1584,6 +1584,7 @@ class Settings:
     """
 
     KEY = "detectors"
+    MAIL_KEY = "mail"
     MASK_KEY = "mask"
     MAX_AREAS = 16
 
@@ -1600,6 +1601,10 @@ class Settings:
         for name, d in self._d.items():  # who is told: mail and Slack, for what was always an alert
             alerting = name in ("motion", "person") or name in cfg.objects
             d["notify"] = {"mail": alerting, "slack": alerting}
+        self._mail = True  # the master switch for alert mails (test mails and the watchdog's fallback are not alerts)
+        saved_mail = store.load_setting(self.MAIL_KEY) if store is not None else None
+        if isinstance(saved_mail, bool):
+            self._mail = saved_mail
         self._mask = tuple(cfg.mask)  # MASK from the env file, until the console saves its own
         stored_mask = store.load_setting(self.MASK_KEY) if store is not None else None
         if isinstance(stored_mask, list):
@@ -1646,6 +1651,18 @@ class Settings:
         if len(out) > cls.MAX_AREAS:
             raise ValueError(f"at most {cls.MAX_AREAS} ignore areas")
         return out
+
+    @property
+    def mail_on(self) -> bool:
+        return self._mail
+
+    def set_mail(self, on: bool, by: str = "") -> None:
+        """Send alert mails or not, for every detector. Slack and the console are not affected."""
+        with self._lock:
+            self._mail = bool(on)
+            self.version += 1
+        if self.store is not None:
+            self.store.save_setting(self.MAIL_KEY, bool(on), by)
 
     def mask(self) -> tuple:
         """Parts of the picture where movement is ignored: (left, top, right, bottom) as fractions."""
@@ -1895,6 +1912,9 @@ class Watcher:
         if filming:  # the mail links to it; the video itself is watched in the console
             event = replace(event, video=event.path.with_suffix(".mp4"))
         to_mail, to_slack = self.settings.notify(event.label or "motion")  # the detector's own choice
+        if to_mail and not self.settings.mail_on:  # the master switch on the Settings tab
+            to_mail = False
+            log.info("alert mail not sent: mails are switched off in the settings")
         self._tell("alert", event.label or "motion", confidence=round(event.confidence, 2),
                    area=round(event.area, 1), picture=event.path.name)
         if self.recorder is not None:  # the mail goes out when the GIF is complete, CLIP_AFTER seconds on
@@ -2746,6 +2766,7 @@ class App:
             "now": int(time.time()),
             "host": socket.gethostname(),
             "slack": {"enabled": bool(cfg.slack_webhook), "channel": cfg.slack_channel},
+            "mail": self.settings.mail_on,
         }
 
     # ---- the settings page (admin only)
@@ -2827,6 +2848,7 @@ class App:
             "sensitivity": list(SENSITIVITY),
             "check": {"available": self.frame_checker is not None, "note": self.model_note},
             "mask": [[round(v * 100, 2) for v in r] for r in self.settings.mask()],
+            "mail": self.settings.mail_on,
             "channels": {"mail": True, "slack": bool(self.cfg.slack_webhook), "ha": bool(self.cfg.ha_webhook)},
             "users": [{"name": u["name"], "role": u["role"], "created": u["created_at"], "last_login": u["last_login"]}
                       for u in self.store.users()],
@@ -3615,7 +3637,7 @@ def make_handler(app: App):
             if path == "/api/login":
                 return self._login(length)
             known = ("/api/detection", "/api/events/delete", "/api/visits/delete", "/api/files/delete",
-                     "/api/cleanup", "/api/logout", "/api/record", "/api/settings", "/api/mask")
+                     "/api/cleanup", "/api/logout", "/api/record", "/api/settings", "/api/mask", "/api/mail")
             settings_route = path.startswith(("/api/users/", "/api/validate/"))
             if path not in known and not settings_route:
                 return self._send(404, b"not found")
@@ -3640,6 +3662,15 @@ def make_handler(app: App):
                 return self._setting(form)
             if path == "/api/mask":
                 return self._mask(form)
+            if path == "/api/mail":
+                state = {"on": True, "off": False}.get(form.get("state", [""])[0])
+                if state is None:
+                    return self._send(400, b"bad request")
+                app.settings.set_mail(state, self.user["name"])
+                log.info("alert mails switched %s from the web page (%s, %s)", "on" if state else "off",
+                         self.user["name"], self._ip())
+                self._audit("setting", f"mail {'on' if state else 'off'}")
+                return self._json(app.settings_page(self.user["name"]))
             if path.startswith("/api/users/"):
                 return self._users(path[len("/api/users/"):], form)
             if path.startswith("/api/validate/"):
